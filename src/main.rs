@@ -108,6 +108,8 @@ headers <url>         response status and headers\n  \
 timing <url>          DNS/connect/TLS/TTFB/total timing breakdown\n  \
 search <query>        web search, results as clickable refs\n\n\
 Act:\n  \
+eval <js>             run JavaScript in the GUI page, print JSON result\n  \
+screenshot [path]     save a PNG of the GUI page (default screenshot.png)\n  \
 fill <ref> <text>     fill a form input ref\n  \
 submit [ref]          submit the filled form (GET or POST)\n  \
 save <file>           save page HTML\n  \
@@ -1931,6 +1933,9 @@ find <words>, table [--csv|--json], feed [url], sitemap <domain>,\n\
 get text|value|count @pN, get attr <name> @pN, stats, headers <url>,\n\
 timing <url>, search <query>.\n\n\
 Act: fill @pN <text>, submit [ref], save <file>, save-text <file>,\n\
+eval <js> and screenshot [path] run in the GUI window only; headless\n\
+mode has no JavaScript engine and no rendered page, so both fail with\n\
+an explicit error there.\n\
 download <ref|url> [file], cookies list|clear, bookmark add|list|open [n],\n\
 state save <file>, state load <file>.\n\n\
 Agent: batch \"open <url>\" \"snapshot -i\" runs in order and stops on the\n\
@@ -2492,6 +2497,54 @@ fn gui_read(opts: &Opts, verb: &str, rest: &[String]) -> Option<i32> {
 
 
 fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
+    if matches!(verb, "eval" | "screenshot") {
+        if opts.headless {
+            eprintln!(
+                "cariin-cli: {verb} needs the GUI window, headless mode has no JavaScript engine or rendered page; start cariin-linux and run without --headless"
+            );
+            return 1;
+        }
+        let cmd = if verb == "eval" {
+            if rest.is_empty() {
+                eprintln!("cariin-cli: usage eval <js>");
+                return 1;
+            }
+            format!("eval {}", rest.join(" "))
+        } else {
+            let raw = rest.first().map(String::as_str).unwrap_or("screenshot.png");
+            let path = std::path::Path::new(raw);
+            let abs = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir().unwrap_or_default().join(path)
+            };
+            format!("screenshot {}", abs.display())
+        };
+        let Some(resp) = gui_command(&cmd) else {
+            eprintln!(
+                "cariin-cli: {verb} needs the GUI window, but Cariin is not running; start cariin-linux first"
+            );
+            return 1;
+        };
+        let ok = json::parse(&resp)
+            .and_then(|v| v.as_obj().and_then(|o| o.get("ok").cloned()))
+            .map(|v| matches!(v, JsonVal::Bool(true)))
+            .unwrap_or(false);
+        if ok {
+            println!("{resp}");
+            return 0;
+        }
+        let err = json::parse(&resp)
+            .and_then(|v| {
+                v.as_obj()
+                    .and_then(|o| o.get("error"))
+                    .and_then(JsonVal::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| resp.clone());
+        eprintln!("cariin-cli: {err}");
+        return 1;
+    }
     let gui_verbs = ["ping", "open", "snapshot", "page", "click", "tabs"];
     let filtered_snapshot = matches!(verb, "snapshot" | "page")
         && rest.iter().any(|a| matches!(a.as_str(), "-i" | "-c" | "--interactive" | "--compact" | "-ic" | "-ci"));

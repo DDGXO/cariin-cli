@@ -3,6 +3,20 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.3.0] - 2026-12-13
+
+### Added
+- `eval <js>` runs JavaScript in the active GUI page and prints the
+  JSON result. Headless mode fails with an explicit error, since it has
+  no JavaScript engine.
+- `screenshot [path]` saves a PNG of the visible GUI page and prints
+  path, width, height, and bytes. Headless mode fails explicitly, since
+  it has no rendered page.
+
+### Changed
+- Release binary is a static musl build, so older machines no longer
+  hit glibc version warnings.
+
 ## [0.2.5] - 2026-12-13
 
 ### Fixed

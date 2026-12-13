@@ -54,9 +54,16 @@ cariin-cli --headless bookmark open 1
 cariin-cli --headless kill
 cariin-cli --json --headless stats
 cariin-cli --ua "MyAgent/1.0" --headless open https://example.com
+cariin-cli eval "document.title"   # GUI window only
+cariin-cli screenshot page.png      # GUI window only
 cariin-cli version
 cariin-cli help
 ```
+
+`eval <js>` runs JavaScript in the active GUI page and prints the JSON
+result; `screenshot [path]` saves a PNG of the visible GUI page. Both
+need the GUI window and fail with an explicit error in headless mode,
+which has no JavaScript engine or rendered page.
 
 `open` prints the page items with refs like `@p1`. `click @p1` follows
 that link. `kill` (aliases `stop`, `close`) ends the headless session

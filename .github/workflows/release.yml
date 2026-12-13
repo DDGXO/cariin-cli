@@ -24,12 +24,18 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
-      - name: Build
-        run: cargo build --release
+      - name: Build static musl binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/cariin-cli
+          file target/x86_64-unknown-linux-musl/release/cariin-cli | grep -q "statically linked"
 
       - name: Prepare asset and notes
         run: |
-          cp target/release/cariin-cli cariin-cli-linux-x86_64
+          cp target/x86_64-unknown-linux-musl/release/cariin-cli cariin-cli-linux-x86_64
           awk -v ver="${{ steps.version.outputs.version }}" '
             $0 ~ "^## \\[" ver "\\]" {flag=1; next}
             /^## \[/ {flag=0}
