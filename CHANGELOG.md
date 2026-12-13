@@ -3,6 +3,22 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.5.3] - 2026-12-13
+
+### Fixed
+- GUI `click` sends a real native mouse event by default
+  (trusted, `event.isTrusted === true`), so strict players
+  accept clicks such as ad Skip. `--no-trusted` forces the
+  plain DOM click; click output reports `trusted` and `via`.
+
+## [0.5.2] - 2026-12-13
+
+### Changed
+- Agent cursor is off by default: GUI clicks fire immediately
+  with no glide delay. `--cursor` (global or `click --cursor
+  @pN`) or `CARIIN_AGENT_CURSOR=1` shows it; `--no-cursor`
+  forces it off.
+
 ## [0.5.1] - 2026-12-13
 
 ### Changed

@@ -96,9 +96,12 @@ cariin-cli --headless --compact read https://example.com
 cariin-cli --headless download https://example.com/file.zip
 ```
 
-- Agent cursor: in GUI mode an amber Agent cursor glides to the
-  target before an agent click fires, so a human can follow along.
-  It never takes the user's own clicks.
+- Agent cursor: off by default, so GUI agent clicks fire
+  immediately with no glide delay. Pass `--cursor` (global, or
+  `click --cursor @pN`) or set `CARIIN_AGENT_CURSOR=1` to show
+  the amber Agent cursor gliding to the target before the click
+  fires, so a human can follow along. `--no-cursor` forces it
+  off. It never takes the user's own clicks.
 - Agent tab: `open --agent <url>` opens a separate tab labeled
   Agent beside the user's tab. Agent page, click, eval, and
   screenshot act on that tab; the user's tab stays untouched.

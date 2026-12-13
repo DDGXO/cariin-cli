@@ -44,6 +44,15 @@ struct Opts {
     allowed_domains: Vec<String>,
     max_output: usize,
     compact: bool,
+    cursor: bool,
+    trusted: bool,
+}
+
+fn cursor_env() -> bool {
+    matches!(
+        std::env::var("CARIIN_AGENT_CURSOR").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes") | Some("on")
+    )
 }
 
 fn gui_data_dir() -> PathBuf {
@@ -79,13 +88,14 @@ Global flags (before the command):\n  \
 --retry <n>           retry transient fetch failures n times\n  \
 --allowed-domains a,b only navigate to these domains (subdomains ok)\n  \
 --max-output <chars>  truncate stdout to at most this many chars\n  \
---compact             dedupe lines, drop short nav boilerplate,\n                        collapse whitespace (read/page/text)\n\n\
+--compact             dedupe lines, drop short nav boilerplate,\n                        collapse whitespace (read/page/text)\n  \
+--cursor              show the amber Agent cursor gliding to the\n                        click target (GUI only). Off by default:\n                        clicks fire immediately, no glide delay.\n                        Also click --cursor <ref>, or env\n                        CARIIN_AGENT_CURSOR=1. --no-cursor: off.\n\n\
 Browse:\n  \
 ping                  check GUI or headless mode\n  \
 open <url|query>      open a page, print items with refs\n  \
 open --agent <url>    open in agent mode in the GUI window\n                        (headless: normal open)\n  \
 page | snapshot [-i] [-c]  items of the current page\n                        -i/--interactive: links, buttons, inputs only\n                        -c/--compact: drop short structural text\n  \
-click <ref>           follow a link ref like @p3\n  \
+click [--cursor] [--trusted] <ref>\n                        click a ref like @p3. GUI clicks send a\n                        real native mouse event by default\n                        (trusted, event.isTrusted true), so\n                        strict players accept them (ad Skip).\n                        --no-trusted: plain DOM click instead.\n                        Agent cursor off unless --cursor given\n  \
 back | forward        move through session history\n  \
 reload                fetch the current page again\n  \
 history               list session history\n  \
@@ -2048,7 +2058,10 @@ doctor diagnoses the install. skills get core prints this text.\n\n\
 Global flags go before the command: --headless, --json, --ua <agent>,\n\
 --session <name> (isolated state and cookies), --header 'Name: value'\n\
 (repeatable), --proxy <url>, --retry <n>, --allowed-domains a,b,\n\
---max-output <chars>, --compact.\n\n\
+--max-output <chars>, --compact, --cursor. The amber Agent cursor\
+is off by default so GUI clicks fire immediately; pass --cursor\
+(global or click --cursor @pN) or set CARIIN_AGENT_CURSOR=1 to\
+show it gliding to the target. --no-cursor forces it off.\n\n\
 Limits: pages that need JavaScript to render content will be sparse;\n\
 click only follows links, fill/submit only handle plain HTML forms."
             );
@@ -4284,6 +4297,25 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
             }
         });
     }
+    if verb == "click" {
+        owned_rest.retain(|a| {
+            if a == "--cursor" {
+                owned_opts.cursor = true;
+                false
+            } else if a == "--no-cursor" {
+                owned_opts.cursor = false;
+                false
+            } else if a == "--trusted" {
+                owned_opts.trusted = true;
+                false
+            } else if a == "--no-trusted" {
+                owned_opts.trusted = false;
+                false
+            } else {
+                true
+            }
+        });
+    }
     let opts = &owned_opts;
     let rest: &[String] = &owned_rest;
     if verb == "watch" {
@@ -4502,7 +4534,14 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
         }
     }
     if !opts.headless && !filtered_snapshot && !network_opts && gui_verbs.contains(&verb) {
-        let cmd = if rest.is_empty() {
+        let cmd = if verb == "click" && !rest.is_empty() {
+            format!(
+                "click {}{}{}",
+                if opts.cursor { "--cursor " } else { "--no-cursor " },
+                if opts.trusted { "--trusted " } else { "--no-trusted " },
+                rest.join(" ")
+            )
+        } else if rest.is_empty() {
             verb.to_string()
         } else {
             format!("{verb} {}", rest.join(" "))
@@ -4535,16 +4574,21 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
                     )
                 };
                 if let Some((url, title)) = settled {
-                    if opts.json {
-                        println!(
-                            "{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"title\":{}}}",
-                            json::escape(&url),
-                            json::escape(&title)
-                        );
-                        return 0;
-                    }
-                    println!("{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"title\":{}}}",
-                        json::escape(&url), json::escape(&title));
+                    let extra = if verb == "click" {
+                        let parsed = json::parse(&resp);
+                        let trusted = parsed.as_ref()
+                            .and_then(|v| v.as_obj().and_then(|o| o.get("trusted").cloned()))
+                            .map(|v| matches!(v, JsonVal::Bool(true)));
+                        let via = parsed.as_ref()
+                            .and_then(|v| v.as_obj().and_then(|o| o.get("via").cloned()))
+                            .and_then(|v| v.as_str().map(str::to_string));
+                        match (trusted, via) {
+                            (Some(t), Some(v)) => format!(",\"trusted\":{},\"via\":{}", t, json::escape(&v)),
+                            _ => String::new(),
+                        }
+                    } else { String::new() };
+                    println!("{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"title\":{}{}}}",
+                        json::escape(&url), json::escape(&title), extra);
                     return 0;
                 }
             }
@@ -4583,6 +4627,10 @@ fn cmd_batch(opts: &Opts, args: &[String]) -> i32 {
                     "--headless" => sub_opts.headless = true,
                     "--json" => sub_opts.json = true,
                     "--compact" | "-c" => sub_opts.compact = true,
+                    "--cursor" => sub_opts.cursor = true,
+                    "--no-cursor" => sub_opts.cursor = false,
+                    "--trusted" => sub_opts.trusted = true,
+                    "--no-trusted" => sub_opts.trusted = false,
                     "--ua" | "--session" | "--header" | "--proxy" | "--retry"
                     | "--allowed-domains" | "--max-output" => {
                         if let Some(value) = raw.get(i + 1) {
@@ -4801,10 +4849,9 @@ fn csv_escape(cell: &str) -> String {
 
 
 fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
-    if args
-        .iter()
-        .any(|a| a == "--json" || a == "--headless" || a == "--compact")
-    {
+    if args.iter().any(|a| {
+        matches!(a.as_str(), "--json" | "--headless" | "--compact" | "--cursor" | "--no-cursor" | "--trusted" | "--no-trusted")
+    }) {
         let mut local = opts.clone();
         let filtered: Vec<String> = args
             .iter()
@@ -4817,6 +4864,18 @@ fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
                     false
                 } else if a.as_str() == "--compact" {
                     local.compact = true;
+                    false
+                } else if a.as_str() == "--cursor" {
+                    local.cursor = true;
+                    false
+                } else if a.as_str() == "--no-cursor" {
+                    local.cursor = false;
+                    false
+                } else if a.as_str() == "--trusted" {
+                    local.trusted = true;
+                    false
+                } else if a.as_str() == "--no-trusted" {
+                    local.trusted = false;
                     false
                 } else {
                     true
@@ -5557,6 +5616,8 @@ fn main() {
         allowed_domains: Vec::new(),
         max_output: 0,
         compact: false,
+        cursor: cursor_env(),
+        trusted: true,
     };
     let mut args: Vec<String> = Vec::new();
     let mut i = 0;
@@ -5568,6 +5629,10 @@ fn main() {
                 "--headless" => opts.headless = true,
                 "--json" => opts.json = true,
                 "--compact" | "-c" => opts.compact = true,
+                "--cursor" => opts.cursor = true,
+                "--trusted" => opts.trusted = true,
+                "--no-trusted" => opts.trusted = false,
+                "--no-cursor" => opts.cursor = false,
                 "--ua" | "--session" | "--header" | "--proxy" | "--retry"
                 | "--allowed-domains" | "--max-output" => {
                     match raw_args.get(i + 1) {
