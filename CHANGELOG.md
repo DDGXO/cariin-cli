@@ -3,6 +3,13 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.5.1] - 2026-12-13
+
+### Changed
+- GUI `open` always opens in the agent tab. Agent commands never
+  touch, navigate, or sit beside a user tab; `--agent` is kept
+  only for compatibility.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

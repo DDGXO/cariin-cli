@@ -2817,7 +2817,7 @@ fn cmd_watch(opts: &Opts, args: &[String]) -> i32 {
     if !url.is_empty() {
         let target = normalize_url(&url);
         let (prev_url, _) = gui_active_tab().unwrap_or_default();
-        if gui_command(&format!("open {target}")).is_none() {
+        if gui_command(&format!("open-agent {target}")).is_none() {
             eprintln!("cariin-cli: could not open {target}");
             return 1;
         }
@@ -4298,7 +4298,9 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
     if verb == "vault" {
         return cmd_vault(opts, rest);
     }
-    if verb == "open" && rest.iter().any(|a| a == "--agent") {
+    // GUI open always lands in the agent tab; --agent is accepted
+    // for compatibility but no longer changes anything.
+    if verb == "open" {
         let parts: Vec<String> = rest
             .iter()
             .filter(|a| a.as_str() != "--agent")
