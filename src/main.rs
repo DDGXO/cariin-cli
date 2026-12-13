@@ -1,0 +1,3256 @@
+mod json;
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::Command;
+
+use json::JsonVal;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Default)]
+struct Item {
+    kind: String,
+    label: String,
+    href: String,
+    name: String,
+    value: String,
+    input_type: String,
+    form_action: String,
+    form_method: String,
+    attrs: String,
+}
+
+#[derive(Default)]
+struct Session {
+    url: String,
+    title: String,
+    items: Vec<Item>,
+    history: Vec<String>,
+    pos: usize,
+    fills: Vec<(usize, String)>,
+}
+
+#[derive(Clone)]
+struct Opts {
+    headless: bool,
+    json: bool,
+    ua: String,
+    session: String,
+    headers: Vec<String>,
+    proxy: String,
+    retry: u32,
+    allowed_domains: Vec<String>,
+    max_output: usize,
+}
+
+fn gui_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CARIIN_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/cariin")
+}
+
+fn cli_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CARIIN_CLI_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/cariin-cli")
+}
+
+fn print_help() {
+    println!(
+        "cariin-cli {VERSION} - agent CLI for Cariin\n\n\
+Usage: cariin-cli [global flags] <command> [args]\n\n\
+Without --headless, GUI commands go to the running Cariin window when\n\
+it is up, and fall back to headless mode when it is not. Headless mode\n\
+needs no display and no JavaScript engine.\n\n\
+Global flags (before the command):\n  \
+--headless            force headless mode\n  \
+--json                JSON output where supported\n  \
+--ua <agent>          user agent (or env CARIIN_CLI_UA)\n  \
+--session <name>      isolated session state and cookies\n  \
+--header 'Name: value'  extra request header, repeatable\n  \
+--proxy <url>         HTTP or SOCKS proxy URL\n  \
+--retry <n>           retry transient fetch failures n times\n  \
+--allowed-domains a,b only navigate to these domains (subdomains ok)\n  \
+--max-output <chars>  truncate stdout to at most this many chars\n\n\
+Browse:\n  \
+ping                  check GUI or headless mode\n  \
+open <url|query>      open a page, print items with refs\n  \
+page | snapshot [-i] [-c]  items of the current page\n                        -i/--interactive: links, buttons, inputs only\n                        -c/--compact: drop short structural text\n  \
+click <ref>           follow a link ref like @p3\n  \
+back | forward        move through session history\n  \
+reload                fetch the current page again\n  \
+history               list session history\n  \
+tabs                  list tabs (GUI) or current page (headless)\n  \
+kill | stop | close   end the headless session and clear its state\n\n\
+Read:\n  \
+text                  readable text of the current page\n  \
+read [url] [--outline]  agent-friendly read: markdown when the site\n                        offers it (Accept, .md, llms.txt), else text\n  \
+markdown [url]        current page (or url) as markdown\n  \
+readable [url]        main article text, boilerplate stripped\n  \
+outline [url]         heading outline\n  \
+get text|value|count <ref>   one field of one item\n  \
+get attr <name> <ref>        one attribute of one item\n  \
+links                 links only, with refs\n  \
+images                images with alt text\n  \
+meta                  title, description, Open Graph, canonical\n  \
+find <words>          lines of page text matching the words\n  \
+table [--csv|--json]  tables as pipe rows, CSV, or JSON\n  \
+feed [url]            discover RSS/Atom/JSON feeds\n  \
+sitemap <domain|url>  list URLs from sitemap.xml\n  \
+stats                 word, link, image counts and page size\n  \
+headers <url>         response status and headers\n  \
+timing <url>          DNS/connect/TLS/TTFB/total timing breakdown\n  \
+search <query>        web search, results as clickable refs\n\n\
+Act:\n  \
+fill <ref> <text>     fill a form input ref\n  \
+submit [ref]          submit the filled form (GET or POST)\n  \
+save <file>           save page HTML\n  \
+save-text <file>      save readable text\n  \
+download <ref|url> [file]\n  \
+cookies list|clear    persistent cookie jar\n  \
+bookmark add|list|open [n]\n  \
+state save <file>     save session, page, and cookies to a file\n  \
+state load <file>     restore a saved state file\n\n\
+Agent:\n  \
+batch \"cmd\" \"cmd\" ... run commands in order, stop on first error\n  \
+assert text <words>   exit 1 unless page text contains the words\n  \
+assert url <part>     exit 1 unless the current URL contains part\n  \
+assert title <words>  exit 1 unless the title contains the words\n  \
+wait --text <words> [--timeout <secs>] [--interval <secs>]\n                        reload until the text appears\n  \
+wait --url <part> [--timeout <secs>]\n  \
+doctor                diagnose curl, data dir, session, GUI socket\n  \
+skills get core       usage instructions matched to this version\n  \
+version               print version\n  \
+help                  this help"
+    );
+}
+
+fn gui_command(cmd: &str) -> Option<String> {
+    let sock_path = gui_data_dir().join("agent.sock");
+    let mut stream = UnixStream::connect(&sock_path).ok()?;
+    writeln!(stream, "{cmd}").ok()?;
+    stream.flush().ok()?;
+    let mut resp = String::new();
+    let mut reader = BufReader::new(&stream);
+    reader.read_line(&mut resp).ok()?;
+    let resp = resp.trim().to_string();
+    if resp.is_empty() { None } else { Some(resp) }
+}
+
+fn print_gui_response(verb: &str, resp: &str, opts: &Opts) -> i32 {
+    if opts.json {
+        println!("{resp}");
+        return 0;
+    }
+    if verb == "snapshot" || verb == "page" {
+        let key = if verb == "snapshot" { "refs" } else { "items" };
+        if let Some(val) = json::parse(resp) {
+            if let Some(items) = val.as_obj().and_then(|o| o.get(key)).and_then(JsonVal::as_arr) {
+                for item in items {
+                    let Some(o) = item.as_obj() else { continue };
+                    let r = o.get("ref").and_then(JsonVal::as_str).unwrap_or("");
+                    let kind = o.get("kind").and_then(JsonVal::as_str).unwrap_or("");
+                    let label = o.get("label").and_then(JsonVal::as_str).unwrap_or("");
+                    let url = o
+                        .get("url")
+                        .and_then(JsonVal::as_str)
+                        .or_else(|| o.get("href").and_then(JsonVal::as_str))
+                        .unwrap_or("");
+                    if url.is_empty() {
+                        println!("{r} {kind} \"{label}\"");
+                    } else {
+                        println!("{r} {kind} \"{label}\" {url}");
+                    }
+                }
+                return 0;
+            }
+        }
+    }
+    println!("{resp}");
+    0
+}
+
+fn encode_query(q: &str) -> String {
+    q.bytes()
+        .map(|b| match b {
+            b' ' => "+".to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn normalize_url(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("file://") {
+        t.to_string()
+    } else if t.contains('.') && !t.contains(' ') {
+        format!("https://{t}")
+    } else {
+        format!("https://duckduckgo.com/?q={}", encode_query(t))
+    }
+}
+
+fn cookie_jar() -> PathBuf {
+    cli_data_dir().join("cookies.txt")
+}
+
+fn curl_base(opts: &Opts) -> Command {
+    let dir = cli_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let jar = cookie_jar();
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sSL", "--max-time", "25", "-A", &opts.ua, "--compressed"]);
+    for header in &opts.headers {
+        cmd.arg("-H").arg(header);
+    }
+    if !opts.proxy.is_empty() {
+        cmd.arg("--proxy").arg(&opts.proxy);
+    }
+    if opts.retry > 0 {
+        cmd.arg("--retry").arg(opts.retry.to_string());
+        cmd.args(["--retry-delay", "1", "--retry-connrefused"]);
+    }
+    cmd.arg("-b").arg(&jar).arg("-c").arg(&jar);
+    cmd
+}
+
+fn fetch(opts: &Opts, url: &str, post_data: Option<&str>) -> Result<(String, String), String> {
+    let mut cmd = curl_base(opts);
+    cmd.args(["-w", "\n__CARIIN_FINAL_URL__:%{url_effective}"]);
+    if let Some(data) = post_data {
+        cmd.args(["-d", data]);
+    }
+    cmd.arg(url);
+    let out = cmd.output().map_err(|e| format!("curl failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "fetch failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let body = String::from_utf8_lossy(&out.stdout).to_string();
+    if let Some(idx) = body.rfind("\n__CARIIN_FINAL_URL__:") {
+        let final_url = body[idx + "\n__CARIIN_FINAL_URL__:".len()..].trim().to_string();
+        Ok((body[..idx].to_string(), final_url))
+    } else {
+        Ok((body, url.to_string()))
+    }
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&hellip;", "...")
+        .replace("&mdash;", "-")
+        .replace("&ndash;", "-")
+        .replace("&rsquo;", "'")
+        .replace("&lsquo;", "'")
+        .replace("&rdquo;", "\"")
+        .replace("&ldquo;", "\"");
+    loop {
+        let Some(start) = out.find("&#") else { break };
+        let Some(rel_end) = out[start..].find(';') else { break };
+        let num = &out[start + 2..start + rel_end];
+        let ch = num
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .unwrap_or(' ');
+        out.replace_range(start..start + rel_end + 1, &ch.to_string());
+    }
+    out
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_entities(&out).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn remove_blocks(html: &str, names: &[&str]) -> String {
+    let mut out = html.to_string();
+    for name in names {
+        loop {
+            let lower = out.to_lowercase();
+            let start = [format!("<{name}>"), format!("<{name} "), format!("<{name}/")]
+                .iter()
+                .filter_map(|pat| lower.find(pat))
+                .min();
+            let Some(start) = start else { break };
+            let close = format!("</{name}>");
+            match lower[start..].find(&close) {
+                Some(pos) => out.replace_range(start..start + pos + close.len(), " "),
+                None => {
+                    out.truncate(start);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn readable_text(html: &str) -> String {
+    let cleaned = remove_blocks(html, &["script", "style", "noscript", "svg", "head"]);
+    let mut spaced = cleaned.clone();
+    for tag in [
+        "</p>", "</div>", "</li>", "</tr>", "</h1>", "</h2>", "</h3>", "</h4>", "<br>", "<br/>",
+        "</section>", "</article>", "</header>", "</footer>",
+    ] {
+        spaced = spaced.replace(tag, "\u{1}");
+        spaced = spaced.replace(&tag.to_uppercase(), "\u{1}");
+    }
+    let stripped = strip_tags(&spaced);
+    let mut lines: Vec<String> = Vec::new();
+    for chunk in stripped.split('\u{1}') {
+        let line = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() && lines.last() != Some(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn attr(tag: &str, name: &str) -> String {
+    let lower = tag.to_lowercase();
+    let needle = format!("{name}=");
+    let mut search_from = 0usize;
+    loop {
+        let Some(rel) = lower[search_from..].find(&needle) else {
+            return String::new();
+        };
+        let start = search_from + rel;
+        let before_ok = start == 0
+            || matches!(lower.as_bytes()[start - 1], b' ' | b'\t' | b'\n' | b'<');
+        if before_ok {
+            let rest = tag[start + needle.len()..].trim_start();
+            if let Some(q) = rest.chars().next() {
+                if q == '"' || q == '\'' {
+                    if let Some(end) = rest[1..].find(q) {
+                        return decode_entities(&rest[1..1 + end]);
+                    }
+                }
+            }
+            return rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('>')
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_string();
+        }
+        search_from = start + needle.len();
+    }
+}
+
+fn parse_attrs(tag: &str) -> String {
+    let bytes = tag.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n') {
+        i += 1;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':' | b'.'))
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name = tag[name_start..i].to_lowercase();
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let value_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = decode_entities(&tag[value_start..i]);
+                i += 1;
+            } else {
+                let value_start = i;
+                while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'>') {
+                    i += 1;
+                }
+                value = decode_entities(&tag[value_start..i]);
+            }
+        }
+        parts.push(format!("{}:{}", json::escape(&name), json::escape(&value)));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+fn resolve_url(base: &str, href: &str) -> String {
+    let href = href.trim();
+    if href.is_empty()
+        || href.starts_with('#')
+        || href.starts_with("javascript:")
+        || href.starts_with("mailto:")
+        || href.starts_with("data:")
+    {
+        return String::new();
+    }
+    if href.starts_with("http://") || href.starts_with("https://") {
+        return href.to_string();
+    }
+    let Some(scheme_end) = base.find("://") else {
+        return href.to_string();
+    };
+    let scheme = &base[..scheme_end];
+    let rest = &base[scheme_end + 3..];
+    let host = rest.split('/').next().unwrap_or("");
+    if let Some(stripped) = href.strip_prefix("//") {
+        return format!("{scheme}://{stripped}");
+    }
+    if href.starts_with('/') {
+        return format!("{scheme}://{host}{href}");
+    }
+    if href.starts_with('?') {
+        let path = rest.split('?').next().unwrap_or("");
+        return format!("{scheme}://{path}{href}");
+    }
+    let path = rest.split('/').skip(1).collect::<Vec<_>>().join("/");
+    let path = path.split('?').next().unwrap_or("");
+    let dir = match path.rfind('/') {
+        Some(i) => &path[..i + 1],
+        None => "",
+    };
+    format!("{scheme}://{host}/{dir}{href}")
+}
+
+struct Tag {
+    name: String,
+    full: String,
+    start: usize,
+    end: usize,
+    closing: bool,
+}
+
+fn scan_tags(html: &str) -> Vec<Tag> {
+    let lower = html.to_lowercase();
+    let bytes = html.as_bytes();
+    let mut tags = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if !html.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let Some(rel_end) = html[i..].find('>') else { break };
+        let end = i + rel_end + 1;
+        let full = html[i..end].to_string();
+        let tag_lower = lower[i..end].to_string();
+        let closing = tag_lower.starts_with("</");
+        let name: String = tag_lower
+            .trim_start_matches('<')
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !closing && matches!(name.as_str(), "script" | "style" | "noscript" | "svg") {
+            let close = format!("</{name}>");
+            if let Some(pos) = lower[end..].find(&close) {
+                i = end + pos + close.len();
+                continue;
+            }
+        }
+        tags.push(Tag { name, full, start: i, end, closing });
+        i = end;
+    }
+    tags
+}
+
+fn inner_text(html: &str, lower: &str, tag: &Tag) -> String {
+    let close = format!("</{}>", tag.name);
+    match lower[tag.end..].find(&close) {
+        Some(pos) => strip_tags(&html[tag.end..tag.end + pos]),
+        None => String::new(),
+    }
+}
+
+fn parse_page(html: &str, base_url: &str) -> (String, Vec<Item>) {
+    let lower = html.to_lowercase();
+    let title = match (lower.find("<title"), lower.find("</title>")) {
+        (Some(a), Some(b)) if b > a => {
+            let open_end = html[a..].find('>').map(|i| a + i + 1).unwrap_or(a);
+            strip_tags(&html[open_end..b])
+        }
+        _ => String::new(),
+    };
+
+    let mut items = Vec::new();
+    let mut form_action = String::new();
+    let mut form_method = String::new();
+    for tag in scan_tags(html) {
+        if tag.name == "form" {
+            if tag.closing {
+                form_action.clear();
+                form_method.clear();
+            } else {
+                let action = attr(&tag.full, "action");
+                form_action = if action.is_empty() {
+                    base_url.to_string()
+                } else {
+                    resolve_url(base_url, &action)
+                };
+                form_method = attr(&tag.full, "method").to_lowercase();
+                if form_method.is_empty() {
+                    form_method = "get".into();
+                }
+            }
+            continue;
+        }
+        if tag.closing
+            || !matches!(
+                tag.name.as_str(),
+                "h1" | "h2" | "h3" | "a" | "button" | "input" | "textarea" | "select" | "p" | "li"
+            )
+        {
+            continue;
+        }
+        let kind = match tag.name.as_str() {
+            "h1" | "h2" | "h3" => "heading",
+            "a" => "link",
+            "input" | "textarea" | "select" => "input",
+            "p" | "li" => "text",
+            _ => "button",
+        };
+        let href = if tag.name == "a" {
+            let raw = attr(&tag.full, "href");
+            let resolved = resolve_url(base_url, &raw);
+            if resolved.contains("duckduckgo.com/l/?") || resolved.contains("uddg=") {
+                match resolved.split("uddg=").nth(1) {
+                    Some(enc) => percent_decode(enc.split('&').next().unwrap_or(enc)),
+                    None => resolved,
+                }
+            } else {
+                resolved
+            }
+        } else {
+            String::new()
+        };
+        let input_type = if tag.name == "input" {
+            let t = attr(&tag.full, "type").to_lowercase();
+            if t.is_empty() { "text".into() } else { t }
+        } else {
+            String::new()
+        };
+        let mut label = String::new();
+        if tag.name == "input" {
+            label = attr(&tag.full, "placeholder");
+            if label.is_empty() {
+                label = attr(&tag.full, "aria-label");
+            }
+            if label.is_empty() {
+                label = attr(&tag.full, "name");
+            }
+            if label.is_empty() {
+                label = input_type.clone();
+            }
+        } else {
+            label = inner_text(html, &lower, &tag);
+            if label.is_empty() {
+                label = attr(&tag.full, "aria-label");
+            }
+            if label.is_empty() {
+                label = attr(&tag.full, "title");
+            }
+        }
+        if label.is_empty() || (kind == "link" && href.is_empty()) {
+            continue;
+        }
+        if kind == "text" && label.chars().count() < 3 {
+            continue;
+        }
+        let label: String = if kind == "text" {
+            label
+        } else {
+            label.chars().take(300).collect()
+        };
+        items.push(Item {
+            kind: kind.into(),
+            label,
+            href,
+            name: attr(&tag.full, "name"),
+            value: attr(&tag.full, "value"),
+            input_type,
+            form_action: form_action.clone(),
+            form_method: form_method.clone(),
+            attrs: parse_attrs(&tag.full),
+        });
+    }
+    (title, items)
+}
+
+fn items_json(items: &[Item]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            format!(
+                r#"{{"ref":"@p{}","kind":{},"label":{},"href":{}}}"#,
+                i + 1,
+                json::escape(&it.kind),
+                json::escape(&it.label),
+                json::escape(&it.href)
+            )
+        })
+        .collect();
+    format!("[{}]", parts.join(","))
+}
+
+fn save_session(s: &Session) {
+    let dir = cli_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let items: Vec<String> = s
+        .items
+        .iter()
+        .map(|it| {
+            format!(
+                r#"{{"kind":{},"label":{},"href":{},"name":{},"value":{},"input_type":{},"form_action":{},"form_method":{},"attrs":{}}}"#,
+                json::escape(&it.kind),
+                json::escape(&it.label),
+                json::escape(&it.href),
+                json::escape(&it.name),
+                json::escape(&it.value),
+                json::escape(&it.input_type),
+                json::escape(&it.form_action),
+                json::escape(&it.form_method),
+                if it.attrs.is_empty() { "{}".to_string() } else { it.attrs.clone() }
+            )
+        })
+        .collect();
+    let history: Vec<String> = s.history.iter().map(|u| json::escape(u)).collect();
+    let fills: Vec<String> = s
+        .fills
+        .iter()
+        .map(|(i, v)| format!(r#"{{"index":{},"value":{}}}"#, i, json::escape(v)))
+        .collect();
+    let body = format!(
+        r#"{{"url":{},"title":{},"items":[{}],"history":[{}],"pos":{},"fills":[{}]}}"#,
+        json::escape(&s.url),
+        json::escape(&s.title),
+        items.join(","),
+        history.join(","),
+        s.pos,
+        fills.join(",")
+    );
+    let _ = std::fs::write(dir.join("session.json"), body);
+}
+
+fn load_session() -> Option<Session> {
+    let raw = std::fs::read_to_string(cli_data_dir().join("session.json")).ok()?;
+    let val = json::parse(&raw)?;
+    let obj = val.as_obj()?;
+    let mut s = Session {
+        url: obj.get("url").and_then(JsonVal::as_str)?.to_string(),
+        title: obj.get("title").and_then(JsonVal::as_str).unwrap_or("").into(),
+        pos: obj.get("pos").and_then(JsonVal::as_u64).unwrap_or(0) as usize,
+        ..Default::default()
+    };
+    if let Some(arr) = obj.get("items").and_then(JsonVal::as_arr) {
+        for it in arr {
+            if let Some(o) = it.as_obj() {
+                let get = |k: &str| o.get(k).and_then(JsonVal::as_str).unwrap_or("").to_string();
+                s.items.push(Item {
+                    kind: get("kind"),
+                    label: get("label"),
+                    href: get("href"),
+                    name: get("name"),
+                    value: get("value"),
+                    input_type: get("input_type"),
+                    form_action: get("form_action"),
+                    form_method: get("form_method"),
+                    attrs: match o.get("attrs").and_then(JsonVal::as_obj) {
+                        Some(map) => {
+                            let parts: Vec<String> = map
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    v.as_str()
+                                        .map(|val| format!("{}:{}", json::escape(k), json::escape(val)))
+                                })
+                                .collect();
+                            format!("{{{}}}", parts.join(","))
+                        }
+                        None => "{}".into(),
+                    },
+                });
+            }
+        }
+    }
+    if let Some(arr) = obj.get("history").and_then(JsonVal::as_arr) {
+        s.history = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    }
+    if let Some(arr) = obj.get("fills").and_then(JsonVal::as_arr) {
+        for f in arr {
+            if let Some(o) = f.as_obj() {
+                if let (Some(i), Some(v)) = (
+                    o.get("index").and_then(JsonVal::as_u64),
+                    o.get("value").and_then(JsonVal::as_str),
+                ) {
+                    s.fills.push((i as usize, v.to_string()));
+                }
+            }
+        }
+    }
+    Some(s)
+}
+
+fn load_html() -> Option<String> {
+    std::fs::read_to_string(cli_data_dir().join("page.html")).ok()
+}
+
+fn print_items(items: &[Item], opts: &Opts) {
+    if opts.json {
+        println!("{{\"ok\":true,\"items\":{}}}", items_json(items));
+        return;
+    }
+    for (i, it) in items.iter().enumerate() {
+        if it.href.is_empty() {
+            println!("@p{} {} \"{}\"", i + 1, it.kind, it.label);
+        } else {
+            println!("@p{} {} \"{}\" {}", i + 1, it.kind, it.label, it.href);
+        }
+    }
+}
+
+fn print_items_filtered(items: &[Item], opts: &Opts, interactive: bool, compact: bool) {
+    let mut seen: Vec<String> = Vec::new();
+    let kept: Vec<(usize, &Item)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| {
+            if interactive {
+                return matches!(it.kind.as_str(), "link" | "button" | "input");
+            }
+            if compact && it.kind == "text" {
+                let words = it.label.split_whitespace().count();
+                if words < 4 {
+                    return false;
+                }
+                let key = it.label.to_lowercase();
+                if seen.contains(&key) {
+                    return false;
+                }
+                seen.push(key);
+            }
+            true
+        })
+        .collect();
+    if opts.json {
+        let parts: Vec<String> = kept
+            .iter()
+            .map(|(i, it)| {
+                format!(
+                    r#"{{"ref":"@p{}","kind":{},"label":{},"href":{}}}"#,
+                    i + 1,
+                    json::escape(&it.kind),
+                    json::escape(&it.label),
+                    json::escape(&it.href)
+                )
+            })
+            .collect();
+        println!("{{\"ok\":true,\"items\":[{}]}}", parts.join(","));
+        return;
+    }
+    for (i, it) in kept {
+        if it.href.is_empty() {
+            println!("@p{} {} \"{}\"", i + 1, it.kind, it.label);
+        } else {
+            println!("@p{} {} \"{}\" {}", i + 1, it.kind, it.label, it.href);
+        }
+    }
+}
+
+fn js_string_literals(js: &str) -> Vec<String> {
+    let bytes = js.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q != b'"' && q != b'\'' && q != b'`' {
+            i += 1;
+            continue;
+        }
+        let mut value = String::new();
+        i += 1;
+        while i < bytes.len() && bytes[i] != q {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let esc = bytes[i + 1];
+                match esc {
+                    b'n' => value.push('\n'),
+                    b't' => value.push('\t'),
+                    b'r' => value.push('\r'),
+                    b'u' if i + 5 < bytes.len() => {
+                        let hex = &js[i + 2..i + 6];
+                        if let Ok(n) = u32::from_str_radix(hex, 16) {
+                            if let Some(ch) = char::from_u32(n) {
+                                value.push(ch);
+                            }
+                        }
+                        i += 4;
+                    }
+                    _ => value.push(esc as char),
+                }
+                i += 2;
+            } else {
+                let ch_len = js[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                value.push_str(&js[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+        i += 1;
+        let lower = value.to_lowercase();
+        let has_content_tag = ["<p", "<a ", "<a>", "<li", "<h1", "<h2", "<h3", "<button", "<div"]
+            .iter()
+            .any(|t| lower.contains(t));
+        if has_content_tag && value.len() < 262_144 {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn expand_script_html(opts: &Opts, html: &str, base_url: &str) -> String {
+    if html.len() > 262_144 {
+        return html.to_string();
+    }
+    let lower = html.to_lowercase();
+    let mut fragments: Vec<String> = Vec::new();
+    let mut search_from = 0usize;
+    let mut external_count = 0usize;
+    while let Some(rel) = lower[search_from..].find("<script") {
+        let start = search_from + rel;
+        let Some(rel_end) = html[start..].find('>') else { break };
+        let tag_end = start + rel_end + 1;
+        let tag = &html[start..tag_end];
+        let close = lower[tag_end..]
+            .find("</script>")
+            .map(|p| tag_end + p)
+            .unwrap_or(html.len());
+        let src = attr(tag, "src");
+        if src.is_empty() {
+            fragments.extend(js_string_literals(&html[tag_end..close]));
+        } else if external_count < 5 {
+            external_count += 1;
+            let script_url = resolve_url(base_url, &src);
+            if !script_url.is_empty() {
+                if let Ok((js, _)) = fetch(opts, &script_url, None) {
+                    if js.len() < 262_144 {
+                        fragments.extend(js_string_literals(&js));
+                    }
+                }
+            }
+        }
+        search_from = close + "</script>".len().min(html.len() - close);
+        if search_from >= html.len() {
+            break;
+        }
+    }
+    if fragments.is_empty() {
+        return html.to_string();
+    }
+    let injected = fragments.join("\n");
+    match lower.rfind("</body>") {
+        Some(pos) => format!("{}{injected}{}", &html[..pos], &html[pos..]),
+        None => format!("{html}{injected}"),
+    }
+}
+
+fn navigate(opts: &Opts, url: &str, post_data: Option<&str>, push_history: bool) -> i32 {
+    navigate_impl(opts, url, post_data, push_history, false)
+}
+
+fn navigate_quiet(opts: &Opts, url: &str) -> i32 {
+    navigate_impl(opts, url, None, true, true)
+}
+
+fn navigate_impl(
+    opts: &Opts,
+    url: &str,
+    post_data: Option<&str>,
+    push_history: bool,
+    quiet: bool,
+) -> i32 {
+    if let Err(e) = check_allowed(opts, url) {
+        eprintln!("cariin-cli: {e}");
+        return 1;
+    }
+    match fetch(opts, url, post_data) {
+        Ok((raw_html, final_url)) => {
+            let html = expand_script_html(opts, &raw_html, &final_url);
+            let (title, items) = parse_page(&html, &final_url);
+            let mut session = load_session().unwrap_or_default();
+            if push_history {
+                session.history.truncate(session.pos + 1);
+                if session.history.last() != Some(&final_url) {
+                    session.history.push(final_url.clone());
+                }
+                session.pos = session.history.len().saturating_sub(1);
+            }
+            session.url = final_url.clone();
+            session.title = title.clone();
+            session.items = items;
+            session.fills.clear();
+            let dir = cli_data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("page.html"), &html);
+            save_session(&session);
+            if quiet {
+                return 0;
+            }
+            if opts.json {
+                println!(
+                    "{{\"ok\":true,\"mode\":\"headless\",\"url\":{},\"title\":{},\"items\":{}}}",
+                    json::escape(&final_url),
+                    json::escape(&title),
+                    items_json(&session.items)
+                );
+            } else {
+                println!(
+                    "{{\"ok\":true,\"mode\":\"headless\",\"url\":{},\"title\":{}}}",
+                    json::escape(&final_url),
+                    json::escape(&title)
+                );
+                print_items(&session.items, opts);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("cariin-cli: {e}");
+            1
+        }
+    }
+}
+
+fn no_page() -> i32 {
+    eprintln!("cariin-cli: no headless page yet, run open <url> first");
+    1
+}
+
+fn ref_index(arg: &str) -> Option<usize> {
+    arg.trim()
+        .trim_start_matches("@p")
+        .trim_start_matches("@e")
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+}
+
+fn host_of(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port.rsplit('@').next().unwrap_or(host_port);
+    host.split(':').next().unwrap_or("").to_lowercase()
+}
+
+fn check_allowed(opts: &Opts, url: &str) -> Result<(), String> {
+    if opts.allowed_domains.is_empty() {
+        return Ok(());
+    }
+    let host = host_of(url);
+    let allowed = opts.allowed_domains.iter().any(|domain| {
+        let domain = domain.trim().trim_start_matches('.').to_lowercase();
+        host == domain || host.ends_with(&format!(".{domain}"))
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "navigation to {host} blocked by --allowed-domains {}",
+            opts.allowed_domains.join(",")
+        ))
+    }
+}
+
+struct Fetched {
+    body: String,
+    final_url: String,
+    status: u32,
+    content_type: String,
+}
+
+fn fetch_full(opts: &Opts, url: &str, accept: Option<&str>) -> Result<Fetched, String> {
+    check_allowed(opts, url)?;
+    let mut cmd = curl_base(opts);
+    if let Some(accept) = accept {
+        cmd.arg("-H").arg(format!("Accept: {accept}"));
+    }
+    cmd.args([
+        "-w",
+        "\n__CARIIN_META__:%{url_effective}\t%{http_code}\t%{content_type}",
+    ]);
+    cmd.arg(url);
+    let out = cmd.output().map_err(|e| format!("curl failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "fetch failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let body = String::from_utf8_lossy(&out.stdout).to_string();
+    if let Some(idx) = body.rfind("\n__CARIIN_META__:") {
+        let meta = &body[idx + "\n__CARIIN_META__:".len()..];
+        let fields: Vec<&str> = meta.trim().split('\t').collect();
+        return Ok(Fetched {
+            body: body[..idx].to_string(),
+            final_url: fields.first().copied().unwrap_or(url).to_string(),
+            status: fields.get(1).and_then(|v| v.parse().ok()).unwrap_or(0),
+            content_type: fields.get(2).copied().unwrap_or("").to_string(),
+        });
+    }
+    Ok(Fetched {
+        body,
+        final_url: url.to_string(),
+        status: 0,
+        content_type: String::new(),
+    })
+}
+
+fn origin_of(url: &str) -> String {
+    match url.find("://") {
+        Some(i) => {
+            let rest = &url[i + 3..];
+            let host = rest.split('/').next().unwrap_or("");
+            format!("{}://{host}", &url[..i])
+        }
+        None => url.to_string(),
+    }
+}
+
+fn looks_like_html(body: &str) -> bool {
+    let head: String = body.chars().take(512).collect::<String>().to_lowercase();
+    let head = head.trim_start();
+    head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || head.contains("<head")
+        || head.contains("<body")
+}
+
+fn inner_html(html: &str, lower: &str, tag: &Tag) -> String {
+    let close = format!("</{}>", tag.name);
+    match lower[tag.end..].find(&close) {
+        Some(pos) => html[tag.end..tag.end + pos].to_string(),
+        None => String::new(),
+    }
+}
+
+fn inline_markdown(fragment: &str, base_url: &str) -> String {
+    let lower = fragment.to_lowercase();
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for tag in scan_tags(fragment) {
+        if tag.start < cursor || tag.closing {
+            continue;
+        }
+        if tag.name == "a" {
+            let href = resolve_url(base_url, &attr(&tag.full, "href"));
+            let label = inner_text(fragment, &lower, &tag);
+            out.push_str(&strip_tags(&fragment[cursor..tag.start]));
+            if href.is_empty() || label.is_empty() {
+                out.push_str(&label);
+            } else {
+                out.push_str(&format!("[{label}]({href})"));
+            }
+            let close = "</a>";
+            cursor = lower[tag.end..]
+                .find(close)
+                .map(|pos| tag.end + pos + close.len())
+                .unwrap_or(tag.end);
+        } else if tag.name == "img" {
+            let src = resolve_url(base_url, &attr(&tag.full, "src"));
+            out.push_str(&strip_tags(&fragment[cursor..tag.start]));
+            if !src.is_empty() {
+                out.push_str(&format!("![{}]({src})", attr(&tag.full, "alt")));
+            }
+            cursor = tag.end;
+        } else if tag.name == "br" {
+            out.push_str(&strip_tags(&fragment[cursor..tag.start]));
+            out.push('\n');
+            cursor = tag.end;
+        }
+    }
+    out.push_str(&strip_tags(&fragment[cursor..]));
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn table_rows(html: &str) -> Vec<Vec<String>> {
+    let lower = html.to_lowercase();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut rest = html;
+    let mut rest_lower = lower.as_str();
+    while let Some(tr) = rest_lower.find("<tr") {
+        let after = &rest[tr..];
+        let after_lower = &rest_lower[tr..];
+        let row_end = after_lower.find("</tr>").unwrap_or(after.len());
+        let row_html = &after[..row_end];
+        let row_lower = &after_lower[..row_end];
+        let mut cells = Vec::new();
+        for tag in scan_tags(row_html) {
+            if !tag.closing && (tag.name == "td" || tag.name == "th") {
+                cells.push(inner_text(row_html, row_lower, &tag));
+            }
+        }
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+        let adv = tr + row_end + 5;
+        if adv >= rest.len() {
+            break;
+        }
+        rest = &rest[adv..];
+        rest_lower = &rest_lower[adv..];
+    }
+    rows
+}
+
+fn markdown_of(html: &str, base_url: &str, title: &str) -> String {
+    let cleaned = remove_blocks(
+        html,
+        &["script", "style", "noscript", "svg", "head", "nav", "footer", "form"],
+    );
+    let lower = cleaned.to_lowercase();
+    let mut blocks: Vec<String> = Vec::new();
+    if !title.is_empty() {
+        blocks.push(format!("# {title}"));
+    }
+    let mut skip_until = 0usize;
+    for tag in scan_tags(&cleaned) {
+        if tag.closing || tag.start < skip_until {
+            continue;
+        }
+        let level = match tag.name.as_str() {
+            "h1" => 1,
+            "h2" => 2,
+            "h3" => 3,
+            "h4" => 4,
+            "h5" => 5,
+            "h6" => 6,
+            _ => 0,
+        };
+        if level > 0 {
+            let text = inline_markdown(&inner_html(&cleaned, &lower, &tag), base_url);
+            if !text.is_empty() && text != title {
+                blocks.push(format!("{} {text}", "#".repeat(level)));
+            }
+            skip_until = lower[tag.end..]
+                .find(&format!("</{}>", tag.name))
+                .map(|pos| tag.end + pos)
+                .unwrap_or(tag.end);
+        } else if matches!(tag.name.as_str(), "p" | "li" | "blockquote" | "pre") {
+            let fragment = inner_html(&cleaned, &lower, &tag);
+            let text = if tag.name == "pre" {
+                strip_tags(&fragment)
+            } else {
+                inline_markdown(&fragment, base_url)
+            };
+            if text.chars().count() >= 2 {
+                let block = match tag.name.as_str() {
+                    "li" => format!("- {text}"),
+                    "blockquote" => format!("> {text}"),
+                    "pre" => format!("```\n{text}\n```"),
+                    _ => text,
+                };
+                if blocks.last() != Some(&block) {
+                    blocks.push(block);
+                }
+            }
+            skip_until = lower[tag.end..]
+                .find(&format!("</{}>", tag.name))
+                .map(|pos| tag.end + pos)
+                .unwrap_or(tag.end);
+        } else if tag.name == "table" {
+            let fragment = inner_html(&cleaned, &lower, &tag);
+            let rows = table_rows(&fragment);
+            if !rows.is_empty() {
+                let mut lines: Vec<String> = Vec::new();
+                for (i, row) in rows.iter().enumerate() {
+                    lines.push(format!("| {} |", row.join(" | ")));
+                    if i == 0 {
+                        lines.push(format!("|{}|", " --- |".repeat(row.len())));
+                    }
+                }
+                blocks.push(lines.join("\n"));
+            }
+            skip_until = lower[tag.end..]
+                .find("</table>")
+                .map(|pos| tag.end + pos)
+                .unwrap_or(tag.end);
+        } else if tag.name == "img" {
+            let src = resolve_url(base_url, &attr(&tag.full, "src"));
+            if !src.is_empty() {
+                blocks.push(format!("![{}]({src})", attr(&tag.full, "alt")));
+            }
+        }
+    }
+    if blocks.len() <= 1 {
+        let text = readable_text(html);
+        if !text.is_empty() {
+            blocks.push(text);
+        }
+    }
+    blocks.join("\n\n")
+}
+
+fn readable_of(html: &str) -> String {
+    let lower = html.to_lowercase();
+    let mut best: Option<String> = None;
+    for name in ["main", "article"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(&format!("<{name}")) {
+            let start = search_from + rel;
+            let Some(rel_end) = html[start..].find('>') else { break };
+            let open_end = start + rel_end + 1;
+            let close = format!("</{name}>");
+            let Some(rel_close) = lower[open_end..].find(&close) else { break };
+            let fragment = &html[open_end..open_end + rel_close];
+            let text = readable_text(fragment);
+            if best.as_ref().map(|b| text.len() > b.len()).unwrap_or(true)
+                && text.chars().count() >= 200
+            {
+                best = Some(text);
+            }
+            search_from = open_end + rel_close + close.len();
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    if let Some(text) = best {
+        return text;
+    }
+    let cleaned = remove_blocks(
+        html,
+        &[
+            "script", "style", "noscript", "svg", "head", "nav", "header", "footer", "aside",
+            "form",
+        ],
+    );
+    readable_text(&cleaned)
+}
+
+fn outline_of(html: &str) -> Vec<(usize, String)> {
+    let lower = html.to_lowercase();
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for tag in scan_tags(html) {
+        if tag.closing {
+            continue;
+        }
+        let level = match tag.name.as_str() {
+            "h1" => 1,
+            "h2" => 2,
+            "h3" => 3,
+            "h4" => 4,
+            "h5" => 5,
+            "h6" => 6,
+            _ => continue,
+        };
+        let text = inner_text(html, &lower, &tag);
+        if !text.is_empty() {
+            out.push((level, text));
+        }
+    }
+    out
+}
+
+fn ensure_page(opts: &Opts, args: &[String]) -> Result<(Session, String), i32> {
+    let url_arg = args.iter().find(|a| !a.starts_with('-'));
+    if let Some(url) = url_arg {
+        let code = navigate_quiet(opts, &normalize_url(url));
+        if code != 0 {
+            return Err(code);
+        }
+    }
+    match (load_session(), load_html()) {
+        (Some(session), Some(html)) => Ok((session, html)),
+        _ => Err(no_page()),
+    }
+}
+
+fn print_text_result(opts: &Opts, key: &str, text: &str, source: &str) {
+    if opts.json {
+        println!(
+            "{{\"ok\":true,\"source\":{},\"{}\":{}}}",
+            json::escape(source),
+            key,
+            json::escape(text)
+        );
+    } else {
+        println!("{text}");
+    }
+}
+
+fn cmd_read(opts: &Opts, args: &[String]) -> i32 {
+    let outline = args.iter().any(|a| a == "--outline");
+    let url_arg = args.iter().find(|a| !a.starts_with('-')).cloned();
+    let target = match &url_arg {
+        Some(url) => normalize_url(url),
+        None => match load_session() {
+            Some(s) if !s.url.is_empty() => s.url.clone(),
+            _ => return no_page(),
+        },
+    };
+    if let Err(e) = check_allowed(opts, &target) {
+        eprintln!("cariin-cli: {e}");
+        return 1;
+    }
+    if !outline {
+        let mut candidates: Vec<(String, Option<&str>, &str)> =
+            vec![(target.clone(), Some("text/markdown"), "accept-markdown")];
+        let path_part = target.split('?').next().unwrap_or(&target);
+        let has_path = target
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(_, path)| !path.is_empty() && path != "/")
+            .unwrap_or(false);
+        if has_path && !path_part.ends_with(".md") {
+            let md_url = match target.split_once('?') {
+                Some((path, query)) => format!("{path}.md?{query}"),
+                None => format!("{target}.md"),
+            };
+            candidates.push((md_url, None, "markdown-url"));
+        }
+        let after_host = target
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(_, path)| path)
+            .unwrap_or("");
+        if after_host.is_empty() || after_host == "/" {
+            candidates.push((
+                format!("{}/llms.txt", origin_of(&target)),
+                None,
+                "llms-txt",
+            ));
+        }
+        for (url, accept, source) in candidates {
+            if let Ok(fetched) = fetch_full(opts, &url, accept) {
+                let is_markdown = fetched.content_type.contains("markdown")
+                    || source != "accept-markdown";
+                if fetched.status == 200
+                    && is_markdown
+                    && !fetched.body.trim().is_empty()
+                    && !looks_like_html(&fetched.body)
+                {
+                    print_text_result(opts, "text", fetched.body.trim(), source);
+                    return 0;
+                }
+            }
+        }
+    }
+    let page_args: Vec<String> = url_arg.into_iter().collect();
+    match ensure_page(opts, &page_args) {
+        Ok((session, html)) => {
+            if outline {
+                print_outline(opts, &html);
+            } else {
+                let text = readable_of(&html);
+                let _ = session;
+                print_text_result(opts, "text", &text, "readable");
+            }
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+fn print_outline(opts: &Opts, html: &str) {
+    let outline = outline_of(html);
+    if opts.json {
+        let parts: Vec<String> = outline
+            .iter()
+            .map(|(level, text)| {
+                format!("{{\"level\":{},\"text\":{}}}", level, json::escape(text))
+            })
+            .collect();
+        println!("{{\"ok\":true,\"outline\":[{}]}}", parts.join(","));
+    } else if outline.is_empty() {
+        println!("no headings on this page");
+    } else {
+        for (level, text) in &outline {
+            println!("{}{}", "  ".repeat(level - 1), text);
+        }
+    }
+}
+
+fn cmd_get(opts: &Opts, args: &[String]) -> i32 {
+    let Some(field) = args.first().map(|a| a.to_lowercase()) else {
+        eprintln!("cariin-cli: usage get text|value|count <ref> | get attr <name> <ref>");
+        return 1;
+    };
+    let Some(session) = load_session() else {
+        return no_page();
+    };
+    if field == "count" {
+        let target = args.get(1).cloned().unwrap_or_default();
+        let count = if target.is_empty() {
+            session.items.len()
+        } else if let Some(idx) = ref_index(&target) {
+            usize::from(idx < session.items.len())
+        } else {
+            session
+                .items
+                .iter()
+                .filter(|it| it.kind == target.to_lowercase())
+                .count()
+        };
+        if opts.json {
+            println!("{{\"ok\":true,\"count\":{count}}}");
+        } else {
+            println!("{count}");
+        }
+        return 0;
+    }
+    let (attr_name, ref_arg) = if field == "attr" {
+        match (args.get(1), args.get(2)) {
+            (Some(name), Some(r)) => (name.to_lowercase(), r.clone()),
+            _ => {
+                eprintln!("cariin-cli: usage get attr <name> <ref>");
+                return 1;
+            }
+        }
+    } else {
+        match args.get(1) {
+            Some(r) => (String::new(), r.clone()),
+            None => {
+                eprintln!("cariin-cli: usage get {field} <ref>");
+                return 1;
+            }
+        }
+    };
+    let Some(idx) = ref_index(&ref_arg) else {
+        eprintln!("cariin-cli: unknown ref {ref_arg}");
+        return 1;
+    };
+    let Some(item) = session.items.get(idx) else {
+        eprintln!("cariin-cli: unknown ref {ref_arg}");
+        return 1;
+    };
+    let value = match field.as_str() {
+        "text" | "label" => item.label.clone(),
+        "value" => session
+            .fills
+            .iter()
+            .find(|(i, _)| *i == idx)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| item.value.clone()),
+        "kind" => item.kind.clone(),
+        "href" | "url" => item.href.clone(),
+        "attr" => {
+            let from_attrs = json::parse(&item.attrs)
+                .and_then(|v| {
+                    v.as_obj()
+                        .and_then(|o| o.get(&attr_name))
+                        .and_then(JsonVal::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_default();
+            if !from_attrs.is_empty() {
+                from_attrs
+            } else {
+                match attr_name.as_str() {
+                    "href" => item.href.clone(),
+                    "name" => item.name.clone(),
+                    "value" => item.value.clone(),
+                    "type" => item.input_type.clone(),
+                    _ => String::new(),
+                }
+            }
+        }
+        _ => {
+            eprintln!("cariin-cli: usage get text|value|count <ref> | get attr <name> <ref>");
+            return 1;
+        }
+    };
+    if opts.json {
+        println!(
+            "{{\"ok\":true,\"ref\":\"@p{}\",\"{}\":{}}}",
+            idx + 1,
+            if field == "attr" { attr_name.as_str() } else { field.as_str() },
+            json::escape(&value)
+        );
+    } else {
+        println!("{value}");
+    }
+    0
+}
+
+fn cmd_feed(opts: &Opts, args: &[String]) -> i32 {
+    let (session, html) = match ensure_page(opts, args) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    let mut feeds: Vec<(String, String, String)> = Vec::new();
+    let mut push_feed = |kind: &str, title: &str, url: String, feeds: &mut Vec<(String, String, String)>| {
+        if !url.is_empty() && !feeds.iter().any(|(_, _, u)| *u == url) {
+            feeds.push((kind.to_string(), title.to_string(), url));
+        }
+    };
+    for tag in scan_tags(&html) {
+        if tag.closing {
+            continue;
+        }
+        if tag.name == "link" {
+            let rel = attr(&tag.full, "rel").to_lowercase();
+            let mime = attr(&tag.full, "type").to_lowercase();
+            if rel.contains("alternate")
+                && (mime.contains("rss")
+                    || mime.contains("atom")
+                    || mime.contains("feed+json")
+                    || mime.contains("xml"))
+            {
+                let kind = if mime.contains("atom") {
+                    "atom"
+                } else if mime.contains("json") {
+                    "json"
+                } else {
+                    "rss"
+                };
+                push_feed(
+                    kind,
+                    &attr(&tag.full, "title"),
+                    resolve_url(&session.url, &attr(&tag.full, "href")),
+                    &mut feeds,
+                );
+            }
+        } else if tag.name == "a" {
+            let href = attr(&tag.full, "href").to_lowercase();
+            if href.ends_with("/feed")
+                || href.ends_with("/feed/")
+                || href.ends_with("rss.xml")
+                || href.ends_with("atom.xml")
+                || href.ends_with("feed.xml")
+                || href.ends_with(".rss")
+            {
+                push_feed(
+                    "feed",
+                    "",
+                    resolve_url(&session.url, &attr(&tag.full, "href")),
+                    &mut feeds,
+                );
+            }
+        }
+    }
+    if feeds.is_empty() {
+        for path in ["/feed", "/rss.xml", "/atom.xml", "/feed.xml"] {
+            let url = format!("{}{path}", origin_of(&session.url));
+            if let Ok(fetched) = fetch_full(opts, &url, None) {
+                let head: String = fetched
+                    .body
+                    .chars()
+                    .take(1024)
+                    .collect::<String>()
+                    .to_lowercase();
+                if fetched.status == 200
+                    && (head.contains("<rss")
+                        || head.contains("<feed")
+                        || fetched.content_type.contains("xml"))
+                {
+                    push_feed("feed", "", fetched.final_url.clone(), &mut feeds);
+                    break;
+                }
+            }
+        }
+    }
+    if opts.json {
+        let parts: Vec<String> = feeds
+            .iter()
+            .map(|(kind, title, url)| {
+                format!(
+                    "{{\"type\":{},\"title\":{},\"url\":{}}}",
+                    json::escape(kind),
+                    json::escape(title),
+                    json::escape(url)
+                )
+            })
+            .collect();
+        println!("{{\"ok\":true,\"feeds\":[{}]}}", parts.join(","));
+    } else if feeds.is_empty() {
+        println!("no feeds found on this page");
+    } else {
+        for (kind, title, url) in &feeds {
+            if title.is_empty() {
+                println!("{kind} {url}");
+            } else {
+                println!("{kind} \"{title}\" {url}");
+            }
+        }
+    }
+    0
+}
+
+fn sitemap_locs(body: &str) -> Vec<String> {
+    let lower = body.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("<loc>") {
+        let start = search_from + rel + "<loc>".len();
+        let Some(rel_end) = lower[start..].find("</loc>") else {
+            break;
+        };
+        let loc = decode_entities(body[start..start + rel_end].trim());
+        if !loc.is_empty() && !out.contains(&loc) {
+            out.push(loc);
+        }
+        search_from = start + rel_end + "</loc>".len();
+    }
+    out
+}
+
+fn cmd_sitemap(opts: &Opts, args: &[String]) -> i32 {
+    let Some(target) = args.first() else {
+        eprintln!("cariin-cli: usage sitemap <domain|url>");
+        return 1;
+    };
+    let normalized = normalize_url(target);
+    let sitemap_url = if normalized.contains("sitemap") || normalized.ends_with(".xml") {
+        normalized.clone()
+    } else {
+        format!("{}/sitemap.xml", origin_of(&normalized))
+    };
+    let fetched = match fetch_full(opts, &sitemap_url, None) {
+        Ok(f) if f.status == 200 => f,
+        Ok(f) => {
+            eprintln!(
+                "cariin-cli: sitemap fetch failed with status {} for {}",
+                f.status, sitemap_url
+            );
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("cariin-cli: {e}");
+            return 1;
+        }
+    };
+    let mut urls = sitemap_locs(&fetched.body);
+    let is_index = fetched.body.to_lowercase().contains("<sitemapindex");
+    if is_index {
+        let children = urls.clone();
+        urls.clear();
+        for child in children.iter().take(10) {
+            if let Ok(child_fetched) = fetch_full(opts, child, None) {
+                if child_fetched.status == 200 {
+                    for loc in sitemap_locs(&child_fetched.body) {
+                        if !urls.contains(&loc) {
+                            urls.push(loc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if opts.json {
+        let parts: Vec<String> = urls.iter().map(|u| json::escape(u)).collect();
+        println!(
+            "{{\"ok\":true,\"sitemap\":{},\"count\":{},\"urls\":[{}]}}",
+            json::escape(&sitemap_url),
+            urls.len(),
+            parts.join(",")
+        );
+    } else if urls.is_empty() {
+        println!("no URLs found in {sitemap_url}");
+    } else {
+        for url in &urls {
+            println!("{url}");
+        }
+    }
+    0
+}
+
+fn cmd_timing(opts: &Opts, args: &[String]) -> i32 {
+    let Some(target) = args.first() else {
+        eprintln!("cariin-cli: usage timing <url>");
+        return 1;
+    };
+    let url = normalize_url(target);
+    if let Err(e) = check_allowed(opts, &url) {
+        eprintln!("cariin-cli: {e}");
+        return 1;
+    }
+    let mut cmd = curl_base(opts);
+    cmd.args([
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{time_namelookup}\t%{time_connect}\t%{time_appconnect}\t%{time_starttransfer}\t%{time_total}\t%{http_code}\t%{size_download}\t%{num_redirects}\t%{url_effective}",
+        &url,
+    ]);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            let fields: Vec<&str> = text.trim().split('\t').collect();
+            let seconds = |i: usize| fields.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let dns = seconds(0);
+            let connect = seconds(1);
+            let tls = seconds(2);
+            let ttfb = seconds(3);
+            let total = seconds(4);
+            if opts.json {
+                println!(
+                    "{{\"ok\":true,\"url\":{},\"status\":{},\"dns_ms\":{:.1},\"connect_ms\":{:.1},\"tls_ms\":{:.1},\"ttfb_ms\":{:.1},\"total_ms\":{:.1},\"bytes\":{},\"redirects\":{}}}",
+                    json::escape(fields.get(8).copied().unwrap_or(&url)),
+                    fields.get(5).copied().unwrap_or("0"),
+                    dns * 1000.0,
+                    connect * 1000.0,
+                    tls * 1000.0,
+                    ttfb * 1000.0,
+                    total * 1000.0,
+                    fields.get(6).copied().unwrap_or("0"),
+                    fields.get(7).copied().unwrap_or("0")
+                );
+            } else {
+                println!("url: {}", fields.get(8).copied().unwrap_or(&url));
+                println!("status: {}", fields.get(5).copied().unwrap_or("0"));
+                println!("dns: {:.1} ms", dns * 1000.0);
+                println!("connect: {:.1} ms", connect * 1000.0);
+                println!("tls: {:.1} ms", tls * 1000.0);
+                println!("ttfb: {:.1} ms", ttfb * 1000.0);
+                println!("total: {:.1} ms", total * 1000.0);
+                println!("bytes: {}", fields.get(6).copied().unwrap_or("0"));
+                println!("redirects: {}", fields.get(7).copied().unwrap_or("0"));
+            }
+            0
+        }
+        Ok(out) => {
+            eprintln!(
+                "cariin-cli: timing failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            1
+        }
+        Err(e) => {
+            eprintln!("cariin-cli: curl failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_doctor(opts: &Opts) -> i32 {
+    let mut checks: Vec<(String, bool, String)> = Vec::new();
+    checks.push(("version".into(), true, VERSION.to_string()));
+    match Command::new("curl").arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let first = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("curl")
+                .to_string();
+            checks.push(("curl".into(), true, first));
+        }
+        _ => checks.push(("curl".into(), false, "curl not found in PATH".into())),
+    }
+    let dir = cli_data_dir();
+    let writable = std::fs::create_dir_all(&dir).is_ok()
+        && std::fs::write(dir.join(".doctor-probe"), "ok").is_ok();
+    let _ = std::fs::remove_file(dir.join(".doctor-probe"));
+    checks.push((
+        "data-dir".into(),
+        writable,
+        dir.display().to_string(),
+    ));
+    checks.push((
+        "session".into(),
+        true,
+        if opts.session.is_empty() {
+            "default".into()
+        } else {
+            opts.session.clone()
+        },
+    ));
+    match load_session() {
+        Some(s) => checks.push((
+            "page".into(),
+            true,
+            format!("{} ({} items)", s.url, s.items.len()),
+        )),
+        None => checks.push(("page".into(), true, "no headless page yet".into())),
+    }
+    let sock = gui_data_dir().join("agent.sock");
+    let gui_up = sock.exists();
+    checks.push((
+        "gui-socket".into(),
+        true,
+        if gui_up {
+            format!("present at {}", sock.display())
+        } else {
+            "GUI not running, headless fallback applies".into()
+        },
+    ));
+    let cookies = cookie_jar();
+    checks.push((
+        "cookies".into(),
+        true,
+        if cookies.exists() {
+            format!("jar at {}", cookies.display())
+        } else {
+            "no cookie jar yet".into()
+        },
+    ));
+    let hard_ok = checks.iter().all(|(_, ok, _)| *ok);
+    if opts.json {
+        let parts: Vec<String> = checks
+            .iter()
+            .map(|(name, ok, detail)| {
+                format!(
+                    "{{\"name\":{},\"ok\":{},\"detail\":{}}}",
+                    json::escape(name),
+                    ok,
+                    json::escape(detail)
+                )
+            })
+            .collect();
+        println!("{{\"ok\":{},\"checks\":[{}]}}", hard_ok, parts.join(","));
+    } else {
+        for (name, ok, detail) in &checks {
+            println!("{} {name}: {detail}", if *ok { "ok  " } else { "FAIL" });
+        }
+    }
+    if hard_ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_skills(opts: &Opts, args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            if opts.json {
+                println!("{{\"ok\":true,\"skills\":[\"core\"]}}");
+            } else {
+                println!("core");
+            }
+            0
+        }
+        "get" => {
+            let name = args.get(1).map(String::as_str).unwrap_or("core");
+            if name != "core" {
+                eprintln!("cariin-cli: unknown skill {name}, available: core");
+                return 1;
+            }
+            let body = format!(
+                "cariin-cli {VERSION} core skill\n\n\
+Browse headless (no JS engine): open <url|query>, page|snapshot [-i] [-c],\n\
+click @pN, back, forward, reload, history, tabs, kill.\n\
+Refs like @p3 come from open/page/snapshot output and stay stable for the\n\
+current page; -i shows only links, buttons, and inputs, -c drops short\n\
+structural text. Refs keep their original numbers when filtered.\n\n\
+Read: text, read [url] (markdown from the site when offered, else readable\n\
+text), markdown [url], readable [url], outline [url], links, images, meta,\n\
+find <words>, table [--csv|--json], feed [url], sitemap <domain>,\n\
+get text|value|count @pN, get attr <name> @pN, stats, headers <url>,\n\
+timing <url>, search <query>.\n\n\
+Act: fill @pN <text>, submit [ref], save <file>, save-text <file>,\n\
+download <ref|url> [file], cookies list|clear, bookmark add|list|open [n],\n\
+state save <file>, state load <file>.\n\n\
+Agent: batch \"open <url>\" \"snapshot -i\" runs in order and stops on the\n\
+first error. assert text|url|title <part> exits 1 on mismatch.\n\
+wait --text <words> [--timeout <secs>] reloads until the text appears.\n\
+doctor diagnoses the install. skills get core prints this text.\n\n\
+Global flags go before the command: --headless, --json, --ua <agent>,\n\
+--session <name> (isolated state and cookies), --header 'Name: value'\n\
+(repeatable), --proxy <url>, --retry <n>, --allowed-domains a,b,\n\
+--max-output <chars>.\n\n\
+Limits: pages that need JavaScript to render content will be sparse;\n\
+click only follows links, fill/submit only handle plain HTML forms."
+            );
+            if opts.json {
+                println!(
+                    "{{\"ok\":true,\"skill\":\"core\",\"version\":{},\"text\":{}}}",
+                    json::escape(VERSION),
+                    json::escape(&body)
+                );
+            } else {
+                println!("{body}");
+            }
+            0
+        }
+        _ => {
+            eprintln!("cariin-cli: usage skills list | skills get core");
+            1
+        }
+    }
+}
+
+fn cmd_state(opts: &Opts, args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let Some(file) = args.get(1) else {
+        eprintln!("cariin-cli: usage state save <file> | state load <file>");
+        return 1;
+    };
+    let dir = cli_data_dir();
+    match sub {
+        "save" => {
+            let session_raw =
+                std::fs::read_to_string(dir.join("session.json")).unwrap_or_else(|_| "null".into());
+            let session_json = if json::parse(&session_raw).is_some() {
+                session_raw
+            } else {
+                "null".to_string()
+            };
+            let page_html = std::fs::read_to_string(dir.join("page.html")).unwrap_or_default();
+            let cookies = std::fs::read_to_string(cookie_jar()).unwrap_or_default();
+            let body = format!(
+                "{{\"version\":1,\"cli_version\":{},\"session\":{},\"page_html\":{},\"cookies\":{}}}",
+                json::escape(VERSION),
+                session_json,
+                json::escape(&page_html),
+                json::escape(&cookies)
+            );
+            match std::fs::write(file, &body) {
+                Ok(()) => {
+                    println!(
+                        "{{\"ok\":true,\"saved\":{},\"bytes\":{}}}",
+                        json::escape(file),
+                        body.len()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("cariin-cli: state save failed: {e}");
+                    1
+                }
+            }
+        }
+        "load" => {
+            let raw = match std::fs::read_to_string(file) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    eprintln!("cariin-cli: state load failed: {e}");
+                    return 1;
+                }
+            };
+            let Some(val) = json::parse(&raw) else {
+                eprintln!("cariin-cli: state file is not valid JSON");
+                return 1;
+            };
+            let Some(obj) = val.as_obj() else {
+                eprintln!("cariin-cli: state file has no state object");
+                return 1;
+            };
+            let _ = std::fs::create_dir_all(&dir);
+            match obj.get("session") {
+                Some(JsonVal::Obj(_)) => {
+                    let start = raw.find("\"session\":").map(|i| i + "\"session\":".len());
+                    let written = start.and_then(|start| {
+                        let rest = raw[start..].trim_start();
+                        let mut depth = 0i32;
+                        let mut in_str = false;
+                        let mut escaped = false;
+                        for (i, ch) in rest.char_indices() {
+                            if in_str {
+                                if escaped {
+                                    escaped = false;
+                                } else if ch == '\\' {
+                                    escaped = true;
+                                } else if ch == '"' {
+                                    in_str = false;
+                                }
+                                continue;
+                            }
+                            match ch {
+                                '"' => in_str = true,
+                                '{' | '[' => depth += 1,
+                                '}' | ']' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        return Some(rest[..i + ch.len_utf8()].to_string());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    });
+                    match written {
+                        Some(session_json) => {
+                            let _ = std::fs::write(dir.join("session.json"), session_json);
+                        }
+                        None => {
+                            eprintln!("cariin-cli: state file session could not be read");
+                            return 1;
+                        }
+                    }
+                }
+                _ => {
+                    let _ = std::fs::remove_file(dir.join("session.json"));
+                }
+            }
+            if let Some(page_html) = obj.get("page_html").and_then(JsonVal::as_str) {
+                if page_html.is_empty() {
+                    let _ = std::fs::remove_file(dir.join("page.html"));
+                } else {
+                    let _ = std::fs::write(dir.join("page.html"), page_html);
+                }
+            }
+            if let Some(cookies) = obj.get("cookies").and_then(JsonVal::as_str) {
+                if cookies.is_empty() {
+                    let _ = std::fs::remove_file(cookie_jar());
+                } else {
+                    let _ = std::fs::write(cookie_jar(), cookies);
+                }
+            }
+            let url = load_session().map(|s| s.url).unwrap_or_default();
+            if opts.json {
+                println!(
+                    "{{\"ok\":true,\"loaded\":{},\"url\":{}}}",
+                    json::escape(file),
+                    json::escape(&url)
+                );
+            } else {
+                println!("{{\"ok\":true,\"loaded\":{},\"url\":{}}}", json::escape(file), json::escape(&url));
+            }
+            0
+        }
+        _ => {
+            eprintln!("cariin-cli: usage state save <file> | state load <file>");
+            1
+        }
+    }
+}
+
+fn split_command_line(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut has_token = false;
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    escaped = true;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    has_token = true;
+                }
+                '\\' => escaped = true,
+                c if c.is_whitespace() => {
+                    if has_token || !current.is_empty() {
+                        out.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    has_token = true;
+                }
+            },
+        }
+    }
+    if has_token || !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
+    let gui_verbs = ["ping", "open", "snapshot", "page", "click", "tabs"];
+    let filtered_snapshot = matches!(verb, "snapshot" | "page")
+        && rest.iter().any(|a| matches!(a.as_str(), "-i" | "-c" | "--interactive" | "--compact" | "-ic" | "-ci"));
+    let network_opts = !opts.session.is_empty()
+        || !opts.headers.is_empty()
+        || !opts.proxy.is_empty()
+        || opts.retry > 0
+        || !opts.allowed_domains.is_empty();
+    if verb == "open" && !opts.allowed_domains.is_empty() {
+        if let Err(e) = check_allowed(opts, &normalize_url(&rest.join(" "))) {
+            eprintln!("cariin-cli: {e}");
+            return 1;
+        }
+    }
+    if !opts.headless && filtered_snapshot && !network_opts {
+        if let Some(resp) = gui_command("snapshot") {
+            let interactive = rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "-i" | "--interactive" | "-ic" | "-ci"));
+            let compact = rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "-c" | "--compact" | "-ic" | "-ci"));
+            if let Some(val) = json::parse(&resp) {
+                if let Some(items) = val
+                    .as_obj()
+                    .and_then(|o| o.get("refs").or_else(|| o.get("items")))
+                    .and_then(JsonVal::as_arr)
+                {
+                    let mut kept: Vec<String> = Vec::new();
+                    for item in items {
+                        let Some(o) = item.as_obj() else { continue };
+                        let kind = o.get("kind").and_then(JsonVal::as_str).unwrap_or("");
+                        let label = o.get("label").and_then(JsonVal::as_str).unwrap_or("");
+                        if interactive && !matches!(kind, "link" | "button" | "input") {
+                            continue;
+                        }
+                        if compact && kind == "text" && label.split_whitespace().count() < 4 {
+                            continue;
+                        }
+                        let r = o.get("ref").and_then(JsonVal::as_str).unwrap_or("");
+                        let url = o
+                            .get("url")
+                            .and_then(JsonVal::as_str)
+                            .or_else(|| o.get("href").and_then(JsonVal::as_str))
+                            .unwrap_or("");
+                        if opts.json {
+                            kept.push(format!(
+                                "{{\"ref\":{},\"kind\":{},\"label\":{},\"href\":{}}}",
+                                json::escape(r),
+                                json::escape(kind),
+                                json::escape(label),
+                                json::escape(url)
+                            ));
+                        } else if url.is_empty() {
+                            kept.push(format!("{r} {kind} \"{label}\""));
+                        } else {
+                            kept.push(format!("{r} {kind} \"{label}\" {url}"));
+                        }
+                    }
+                    if opts.json {
+                        println!("{{\"ok\":true,\"items\":[{}]}}", kept.join(","));
+                    } else {
+                        for line in kept {
+                            println!("{line}");
+                        }
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
+    if !opts.headless && !filtered_snapshot && !network_opts && gui_verbs.contains(&verb) {
+        let cmd = if rest.is_empty() {
+            verb.to_string()
+        } else {
+            format!("{verb} {}", rest.join(" "))
+        };
+        if let Some(resp) = gui_command(&cmd) {
+            return print_gui_response(verb, &resp, opts);
+        }
+    }
+    headless(opts, verb, rest)
+}
+
+fn cmd_batch(opts: &Opts, args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("cariin-cli: usage batch \"cmd\" \"cmd\" ...");
+        return 1;
+    }
+    for line in args {
+        let parts = split_command_line(line);
+        let Some((verb, rest)) = parts.split_first() else {
+            continue;
+        };
+        if verb == "batch" {
+            eprintln!("cariin-cli: batch cannot nest inside batch");
+            return 1;
+        }
+        let mut sub_opts = opts.clone();
+        let mut sub_args: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        let mut seen_verb = false;
+        let mut sub_verb = verb.clone();
+        let raw: Vec<String> = std::iter::once(verb.clone())
+            .chain(rest.iter().cloned())
+            .collect();
+        while i < raw.len() {
+            let a = &raw[i];
+            if !seen_verb {
+                match a.as_str() {
+                    "--headless" => sub_opts.headless = true,
+                    "--json" => sub_opts.json = true,
+                    "--ua" | "--session" | "--header" | "--proxy" | "--retry"
+                    | "--allowed-domains" | "--max-output" => {
+                        if let Some(value) = raw.get(i + 1) {
+                            apply_global_flag(&mut sub_opts, a, value);
+                            i += 1;
+                        }
+                    }
+                    _ if a.contains('=') && a.starts_with("--") => {
+                        let (flag, value) = a.split_once('=').unwrap();
+                        apply_global_flag(&mut sub_opts, flag, value);
+                    }
+                    _ => {
+                        seen_verb = true;
+                        sub_verb = a.clone();
+                    }
+                }
+            } else {
+                sub_args.push(a.clone());
+            }
+            i += 1;
+        }
+        let code = dispatch(&sub_opts, &sub_verb, &sub_args);
+        if code != 0 {
+            eprintln!("cariin-cli: batch stopped at: {line}");
+            return code;
+        }
+    }
+    0
+}
+
+fn apply_global_flag(opts: &mut Opts, flag: &str, value: &str) {
+    match flag {
+        "--ua" => opts.ua = value.to_string(),
+        "--session" => {
+            opts.session = value.to_string();
+            set_session_dir(value);
+        }
+        "--header" => opts.headers.push(value.to_string()),
+        "--proxy" => opts.proxy = value.to_string(),
+        "--retry" => opts.retry = value.parse().unwrap_or(0),
+        "--allowed-domains" => {
+            opts.allowed_domains = value
+                .split(',')
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .collect()
+        }
+        "--max-output" => opts.max_output = value.parse().unwrap_or(0),
+        _ => {}
+    }
+}
+
+fn set_session_dir(name: &str) {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe = safe.trim_matches('.');
+    if safe.is_empty() || safe == ".." {
+        return;
+    }
+    let base = match std::env::var("CARIIN_CLI_BASE_DIR") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            PathBuf::from(home).join(".local/share/cariin-cli")
+        }
+    };
+    std::env::set_var("CARIIN_CLI_DATA_DIR", base.join("sessions").join(safe));
+}
+
+fn cmd_assert(opts: &Opts, args: &[String]) -> i32 {
+    let Some(kind) = args.first().map(|a| a.to_lowercase()) else {
+        eprintln!("cariin-cli: usage assert text|url|title <part>");
+        return 1;
+    };
+    let needle = args[1..].join(" ");
+    if needle.is_empty() {
+        eprintln!("cariin-cli: usage assert text|url|title <part>");
+        return 1;
+    }
+    let haystack = match kind.as_str() {
+        "text" => match load_html() {
+            Some(html) => readable_text(&html),
+            None => return no_page(),
+        },
+        "url" => match load_session() {
+            Some(s) => s.url,
+            None => return no_page(),
+        },
+        "title" => match load_session() {
+            Some(s) => s.title,
+            None => return no_page(),
+        },
+        _ => {
+            eprintln!("cariin-cli: usage assert text|url|title <part>");
+            return 1;
+        }
+    };
+    let ok = haystack.to_lowercase().contains(&needle.to_lowercase());
+    if opts.json {
+        println!(
+            "{{\"ok\":{},\"assert\":{},\"needle\":{}}}",
+            ok,
+            json::escape(&kind),
+            json::escape(&needle)
+        );
+    } else if ok {
+        println!("ok assert {kind} contains \"{needle}\"");
+    } else {
+        eprintln!("cariin-cli: assert {kind} failed, \"{needle}\" not found");
+    }
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_wait(opts: &Opts, args: &[String]) -> i32 {
+    let mut text_needle = String::new();
+    let mut url_needle = String::new();
+    let mut timeout_secs: u64 = 10;
+    let mut interval_secs: u64 = 1;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--text" => {
+                i += 1;
+                text_needle = args.get(i).cloned().unwrap_or_default();
+            }
+            "--url" => {
+                i += 1;
+                url_needle = args.get(i).cloned().unwrap_or_default();
+            }
+            "--timeout" => {
+                i += 1;
+                timeout_secs = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(10);
+            }
+            "--interval" => {
+                i += 1;
+                interval_secs = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+            }
+            other if text_needle.is_empty() && !other.starts_with('-') => {
+                text_needle = args[i..].join(" ");
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if text_needle.is_empty() && url_needle.is_empty() {
+        eprintln!("cariin-cli: usage wait --text <words> [--timeout <secs>]");
+        return 1;
+    }
+    let started = std::time::Instant::now();
+    loop {
+        let text_ok = if text_needle.is_empty() {
+            true
+        } else {
+            load_html()
+                .map(|html| {
+                    readable_text(&html)
+                        .to_lowercase()
+                        .contains(&text_needle.to_lowercase())
+                })
+                .unwrap_or(false)
+        };
+        let url_ok = if url_needle.is_empty() {
+            true
+        } else {
+            load_session()
+                .map(|s| s.url.to_lowercase().contains(&url_needle.to_lowercase()))
+                .unwrap_or(false)
+        };
+        if text_ok && url_ok {
+            if opts.json {
+                println!(
+                    "{{\"ok\":true,\"waited_ms\":{}}}",
+                    started.elapsed().as_millis()
+                );
+            } else {
+                println!("ok wait matched after {} ms", started.elapsed().as_millis());
+            }
+            return 0;
+        }
+        if started.elapsed().as_secs() >= timeout_secs {
+            eprintln!(
+                "cariin-cli: wait timed out after {timeout_secs} s"
+            );
+            return 1;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+        if let Some(session) = load_session() {
+            if !session.url.is_empty() {
+                let url = session.url.clone();
+                let _ = navigate_impl(opts, &url, None, false, true);
+            }
+        }
+    }
+}
+
+fn csv_escape(cell: &str) -> String {
+    if cell.contains(',') || cell.contains('"') || cell.contains('\n') {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
+}
+
+
+fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--json" || a == "--headless") {
+        let mut local = opts.clone();
+        let filtered: Vec<String> = args
+            .iter()
+            .filter(|a| {
+                if a.as_str() == "--json" {
+                    local.json = true;
+                    false
+                } else if a.as_str() == "--headless" {
+                    local.headless = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        return headless(&local, verb, &filtered);
+    }
+    let arg = args.join(" ");
+    match verb {
+        "ping" => {
+            println!("{{\"ok\":true,\"mode\":\"headless\"}}");
+            0
+        }
+        "version" | "--version" | "-V" => {
+            if opts.json {
+                println!("{{\"ok\":true,\"version\":{}}}", json::escape(VERSION));
+            } else {
+                println!("cariin-cli {VERSION}");
+            }
+            0
+        }
+        "help" | "--help" | "-h" => {
+            print_help();
+            0
+        }
+        "kill" | "stop" | "close" => {
+            let dir = cli_data_dir();
+            let mut removed = Vec::new();
+            for name in ["session.json", "page.html"] {
+                if std::fs::remove_file(dir.join(name)).is_ok() {
+                    removed.push(name);
+                }
+            }
+            if opts.json {
+                println!("{{\"ok\":true,\"killed\":\"headless\",\"cleared\":{}}}", removed.len());
+            } else {
+                println!("{{\"ok\":true,\"killed\":\"headless\"}}");
+            }
+            0
+        }
+        "open" => navigate(opts, &normalize_url(&arg), None, true),
+        "reload" => match load_session() {
+            Some(s) if !s.url.is_empty() => navigate(opts, &s.url.clone(), None, false),
+            _ => no_page(),
+        },
+        "back" | "forward" => {
+            let Some(mut s) = load_session() else { return no_page() };
+            let target = if verb == "back" {
+                s.pos.checked_sub(1)
+            } else if s.pos + 1 < s.history.len() {
+                Some(s.pos + 1)
+            } else {
+                None
+            };
+            let Some(pos) = target else {
+                eprintln!("cariin-cli: no page {verb} in history");
+                return 1;
+            };
+            s.pos = pos;
+            let url = s.history[pos].clone();
+            save_session(&s);
+            navigate(opts, &url, None, false)
+        }
+        "history" => match load_session() {
+            Some(s) => {
+                if opts.json {
+                    let parts: Vec<String> = s.history.iter().map(|u| json::escape(u)).collect();
+                    println!(
+                        "{{\"ok\":true,\"pos\":{},\"history\":[{}]}}",
+                        s.pos,
+                        parts.join(",")
+                    );
+                } else {
+                    for (i, u) in s.history.iter().enumerate() {
+                        println!("{}{} {}", if i == s.pos { "* " } else { "  " }, i + 1, u);
+                    }
+                }
+                0
+            }
+            None => no_page(),
+        },
+        "tabs" => match load_session() {
+            Some(s) => {
+                println!(
+                    "{{\"ok\":true,\"mode\":\"headless\",\"tabs\":[{{\"title\":{},\"url\":{},\"active\":true}}]}}",
+                    json::escape(&s.title),
+                    json::escape(&s.url)
+                );
+                0
+            }
+            None => {
+                println!("{{\"ok\":true,\"mode\":\"headless\",\"tabs\":[]}}");
+                0
+            }
+        },
+        "snapshot" | "page" => match load_session() {
+            Some(s) => {
+                let interactive = args.iter().any(|a| {
+                    matches!(a.as_str(), "-i" | "--interactive" | "-ic" | "-ci")
+                });
+                let compact = args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-c" | "--compact" | "-ic" | "-ci"));
+                let unknown: Vec<&String> = args
+                    .iter()
+                    .filter(|a| {
+                        !matches!(
+                            a.as_str(),
+                            "-i" | "-c" | "--interactive" | "--compact" | "-ic" | "-ci"
+                        )
+                    })
+                    .collect();
+                if !unknown.is_empty() {
+                    eprintln!("cariin-cli: usage {verb} [-i] [-c]");
+                    return 1;
+                }
+                print_items_filtered(&s.items, opts, interactive, compact);
+                0
+            }
+            None => no_page(),
+        },
+        "links" => match load_session() {
+            Some(s) => {
+                let links: Vec<Item> =
+                    s.items.iter().filter(|i| i.kind == "link").cloned().collect();
+                if opts.json {
+                    println!("{{\"ok\":true,\"items\":{}}}", items_json(&links));
+                } else {
+                    for (idx, it) in s.items.iter().enumerate() {
+                        if it.kind == "link" {
+                            println!("@p{} link \"{}\" {}", idx + 1, it.label, it.href);
+                        }
+                    }
+                }
+                0
+            }
+            None => no_page(),
+        },
+        "click" => {
+            let Some(s) = load_session() else { return no_page() };
+            let Some(item) = ref_index(&arg).and_then(|i| s.items.get(i)) else {
+                eprintln!("cariin-cli: unknown ref {arg}");
+                return 1;
+            };
+            if item.href.is_empty() {
+                eprintln!("cariin-cli: ref {arg} has no link to follow in headless mode");
+                return 1;
+            }
+            navigate(opts, &item.href.clone(), None, true)
+        }
+        "text" => match load_html() {
+            Some(html) => {
+                let text = readable_text(&html);
+                if opts.json {
+                    println!("{{\"ok\":true,\"text\":{}}}", json::escape(&text));
+                } else {
+                    println!("{text}");
+                }
+                0
+            }
+            None => no_page(),
+        },
+        "find" => match load_html() {
+            Some(html) => {
+                let needle = arg.to_lowercase();
+                let hits: Vec<String> = readable_text(&html)
+                    .lines()
+                    .filter(|l| l.to_lowercase().contains(&needle))
+                    .map(String::from)
+                    .collect();
+                if opts.json {
+                    let parts: Vec<String> = hits.iter().map(|h| json::escape(h)).collect();
+                    println!("{{\"ok\":true,\"hits\":[{}]}}", parts.join(","));
+                } else if hits.is_empty() {
+                    println!("no match for \"{arg}\"");
+                } else {
+                    for h in &hits {
+                        println!("{h}");
+                    }
+                }
+                0
+            }
+            None => no_page(),
+        },
+        "images" => match (load_session(), load_html()) {
+            (Some(s), Some(html)) => {
+                let mut imgs: Vec<(String, String)> = Vec::new();
+                for tag in scan_tags(&html) {
+                    if tag.name == "img" && !tag.closing {
+                        let src = resolve_url(&s.url, &attr(&tag.full, "src"));
+                        if !src.is_empty() {
+                            imgs.push((src, attr(&tag.full, "alt")));
+                        }
+                    }
+                }
+                if opts.json {
+                    let parts: Vec<String> = imgs
+                        .iter()
+                        .map(|(src, alt)| {
+                            format!(
+                                "{{\"src\":{},\"alt\":{}}}",
+                                json::escape(src),
+                                json::escape(alt)
+                            )
+                        })
+                        .collect();
+                    println!("{{\"ok\":true,\"images\":[{}]}}", parts.join(","));
+                } else {
+                    for (src, alt) in &imgs {
+                        println!("image \"{alt}\" {src}");
+                    }
+                }
+                0
+            }
+            _ => no_page(),
+        },
+        "meta" => match (load_session(), load_html()) {
+            (Some(s), Some(html)) => {
+                let mut pairs: Vec<(String, String)> = vec![
+                    ("title".into(), s.title.clone()),
+                    ("url".into(), s.url.clone()),
+                ];
+                for tag in scan_tags(&html) {
+                    if tag.closing {
+                        continue;
+                    }
+                    if tag.name == "meta" {
+                        let key = {
+                            let n = attr(&tag.full, "name");
+                            if !n.is_empty() { n } else { attr(&tag.full, "property") }
+                        };
+                        let content = attr(&tag.full, "content");
+                        if !key.is_empty() && !content.is_empty() {
+                            pairs.push((key, content));
+                        }
+                    } else if tag.name == "link"
+                        && attr(&tag.full, "rel").to_lowercase() == "canonical"
+                    {
+                        pairs.push(("canonical".into(), attr(&tag.full, "href")));
+                    }
+                }
+                if opts.json {
+                    let parts: Vec<String> = pairs
+                        .iter()
+                        .map(|(k, v)| format!("{}:{}", json::escape(k), json::escape(v)))
+                        .collect();
+                    println!("{{\"ok\":true,\"meta\":{{{}}}}}", parts.join(","));
+                } else {
+                    for (k, v) in &pairs {
+                        println!("{k}: {v}");
+                    }
+                }
+                0
+            }
+            _ => no_page(),
+        },
+        "table" => match load_html() {
+            Some(html) => {
+                let rows = table_rows(&html);
+                let csv = args.iter().any(|a| a == "--csv");
+                if csv {
+                    for r in &rows {
+                        let cells: Vec<String> = r.iter().map(|c| csv_escape(c)).collect();
+                        println!("{}", cells.join(","));
+                    }
+                } else if opts.json {
+                    let parts: Vec<String> = rows
+                        .iter()
+                        .map(|r| {
+                            let cells: Vec<String> = r.iter().map(|c| json::escape(c)).collect();
+                            format!("[{}]", cells.join(","))
+                        })
+                        .collect();
+                    println!("{{\"ok\":true,\"rows\":[{}]}}", parts.join(","));
+                } else if rows.is_empty() {
+                    println!("no tables on this page");
+                } else {
+                    for r in &rows {
+                        println!("{}", r.join(" | "));
+                    }
+                }
+                0
+            }
+            None => no_page(),
+        },
+        "stats" => match (load_session(), load_html()) {
+            (Some(s), Some(html)) => {
+                let text = readable_text(&html);
+                let words = text.split_whitespace().count();
+                let links = s.items.iter().filter(|i| i.kind == "link").count();
+                let images = scan_tags(&html)
+                    .iter()
+                    .filter(|t| t.name == "img" && !t.closing)
+                    .count();
+                if opts.json {
+                    println!(
+                        "{{\"ok\":true,\"url\":{},\"words\":{},\"links\":{},\"images\":{},\"items\":{},\"bytes\":{}}}",
+                        json::escape(&s.url),
+                        words,
+                        links,
+                        images,
+                        s.items.len(),
+                        html.len()
+                    );
+                } else {
+                    println!("url: {}", s.url);
+                    println!("words: {words}");
+                    println!("links: {links}");
+                    println!("images: {images}");
+                    println!("items: {}", s.items.len());
+                    println!("bytes: {}", html.len());
+                }
+                0
+            }
+            _ => no_page(),
+        },
+        "headers" => {
+            let url = normalize_url(&arg);
+            let mut cmd = curl_base(opts);
+            cmd.args(["-IL", &url]);
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout).to_string();
+                    if opts.json {
+                        println!("{{\"ok\":true,\"headers\":{}}}", json::escape(text.trim()));
+                    } else {
+                        print!("{text}");
+                    }
+                    0
+                }
+                Ok(out) => {
+                    eprintln!(
+                        "cariin-cli: headers failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                    1
+                }
+                Err(e) => {
+                    eprintln!("cariin-cli: curl failed: {e}");
+                    1
+                }
+            }
+        }
+        "search" => {
+            let url = format!("https://html.duckduckgo.com/html/?q={}", encode_query(&arg));
+            navigate(opts, &url, None, true)
+        }
+        "fill" => {
+            let Some(mut s) = load_session() else { return no_page() };
+            let Some(idx) = args.first().and_then(|a| ref_index(a)) else {
+                eprintln!("cariin-cli: usage fill <ref> <text>");
+                return 1;
+            };
+            if s.items.get(idx).map(|i| i.kind.as_str()) != Some("input") {
+                eprintln!("cariin-cli: ref @p{} is not an input", idx + 1);
+                return 1;
+            }
+            let value = args[1..].join(" ");
+            s.fills.retain(|(i, _)| *i != idx);
+            s.fills.push((idx, value.clone()));
+            save_session(&s);
+            println!("{{\"ok\":true,\"filled\":\"@p{}\",\"value\":{}}}", idx + 1, json::escape(&value));
+            0
+        }
+        "submit" => {
+            let Some(s) = load_session() else { return no_page() };
+            let anchor = args
+                .first()
+                .and_then(|a| ref_index(a))
+                .or_else(|| s.fills.first().map(|(i, _)| *i));
+            let Some(anchor) = anchor else {
+                eprintln!("cariin-cli: nothing filled, run fill <ref> <text> first");
+                return 1;
+            };
+            let Some(form_item) = s.items.get(anchor) else {
+                eprintln!("cariin-cli: unknown ref");
+                return 1;
+            };
+            let action = if form_item.form_action.is_empty() {
+                s.url.clone()
+            } else {
+                form_item.form_action.clone()
+            };
+            let method = if form_item.form_method.is_empty() {
+                "get".to_string()
+            } else {
+                form_item.form_method.clone()
+            };
+            let mut fields: Vec<String> = Vec::new();
+            for (i, it) in s.items.iter().enumerate() {
+                if it.kind != "input" || it.name.is_empty() || it.form_action != form_item.form_action {
+                    continue;
+                }
+                if matches!(it.input_type.as_str(), "submit" | "button" | "image" | "file") {
+                    continue;
+                }
+                let value = s
+                    .fills
+                    .iter()
+                    .find(|(fi, _)| *fi == i)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| it.value.clone());
+                fields.push(format!("{}={}", encode_query(&it.name), encode_query(&value)));
+            }
+            let data = fields.join("&");
+            if method == "post" {
+                navigate(opts, &action, Some(&data), true)
+            } else {
+                let sep = if action.contains('?') { "&" } else { "?" };
+                navigate(opts, &format!("{action}{sep}{data}"), None, true)
+            }
+        }
+        "save" | "save-text" => {
+            let Some(html) = load_html() else { return no_page() };
+            let Some(file) = args.first() else {
+                eprintln!("cariin-cli: usage {verb} <file>");
+                return 1;
+            };
+            let content = if verb == "save" { html } else { readable_text(&html) };
+            match std::fs::write(file, &content) {
+                Ok(()) => {
+                    println!(
+                        "{{\"ok\":true,\"saved\":{},\"bytes\":{}}}",
+                        json::escape(file),
+                        content.len()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("cariin-cli: save failed: {e}");
+                    1
+                }
+            }
+        }
+        "download" => {
+            let Some(target) = args.first() else {
+                eprintln!("cariin-cli: usage download <ref|url> [file]");
+                return 1;
+            };
+            let url = match ref_index(target) {
+                Some(idx) => match load_session().and_then(|s| s.items.get(idx).cloned()) {
+                    Some(it) if !it.href.is_empty() => it.href,
+                    _ => {
+                        eprintln!("cariin-cli: unknown ref {target}");
+                        return 1;
+                    }
+                },
+                None => normalize_url(target),
+            };
+            let file = args.get(1).cloned().unwrap_or_else(|| {
+                url.rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("download.bin")
+                    .split('?')
+                    .next()
+                    .unwrap_or("download.bin")
+                    .to_string()
+            });
+            let mut cmd = curl_base(opts);
+            cmd.args(["-fL", "-o", &file, &url]);
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                    println!(
+                        "{{\"ok\":true,\"downloaded\":{},\"file\":{},\"bytes\":{}}}",
+                        json::escape(&url),
+                        json::escape(&file),
+                        bytes
+                    );
+                    0
+                }
+                Ok(out) => {
+                    eprintln!(
+                        "cariin-cli: download failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                    1
+                }
+                Err(e) => {
+                    eprintln!("cariin-cli: curl failed: {e}");
+                    1
+                }
+            }
+        }
+        "cookies" => {
+            let sub = args.first().map(String::as_str).unwrap_or("list");
+            match sub {
+                "clear" => {
+                    let _ = std::fs::remove_file(cookie_jar());
+                    println!("{{\"ok\":true,\"cookies\":\"cleared\"}}");
+                    0
+                }
+                "list" => {
+                    let raw = std::fs::read_to_string(cookie_jar()).unwrap_or_default();
+                    let mut rows: Vec<(String, String, String)> = Vec::new();
+                    for line in raw.lines() {
+                        if line.starts_with('#') || line.trim().is_empty() {
+                            continue;
+                        }
+                        let f: Vec<&str> = line.split('\t').collect();
+                        if f.len() >= 7 {
+                            rows.push((f[0].into(), f[5].into(), f[6].into()));
+                        }
+                    }
+                    if opts.json {
+                        let parts: Vec<String> = rows
+                            .iter()
+                            .map(|(d, n, v)| {
+                                format!(
+                                    "{{\"domain\":{},\"name\":{},\"value\":{}}}",
+                                    json::escape(d),
+                                    json::escape(n),
+                                    json::escape(v)
+                                )
+                            })
+                            .collect();
+                        println!("{{\"ok\":true,\"cookies\":[{}]}}", parts.join(","));
+                    } else if rows.is_empty() {
+                        println!("no cookies stored");
+                    } else {
+                        for (d, n, v) in &rows {
+                            println!("{d} {n}={v}");
+                        }
+                    }
+                    0
+                }
+                _ => {
+                    eprintln!("cariin-cli: usage cookies list|clear");
+                    1
+                }
+            }
+        }
+        "bookmark" => {
+            let dir = cli_data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("bookmarks.json");
+            let mut marks: Vec<(String, String)> = Vec::new();
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Some(arr) = json::parse(&raw).and_then(|v| v.as_arr().map(|a| a.to_vec())) {
+                    for m in &arr {
+                        if let Some(o) = m.as_obj() {
+                            marks.push((
+                                o.get("title").and_then(JsonVal::as_str).unwrap_or("").into(),
+                                o.get("url").and_then(JsonVal::as_str).unwrap_or("").into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            let sub = args.first().map(String::as_str).unwrap_or("list");
+            match sub {
+                "add" => {
+                    let (title, url) = if let Some(u) = args.get(1) {
+                        (args[2..].join(" "), normalize_url(u))
+                    } else {
+                        match load_session() {
+                            Some(s) => (s.title.clone(), s.url.clone()),
+                            None => return no_page(),
+                        }
+                    };
+                    let title = if title.is_empty() { url.clone() } else { title };
+                    marks.push((title.clone(), url.clone()));
+                    let body = format!(
+                        "[{}]",
+                        marks
+                            .iter()
+                            .map(|(t, u)| format!(
+                                "{{\"title\":{},\"url\":{}}}",
+                                json::escape(t),
+                                json::escape(u)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    let _ = std::fs::write(&path, body);
+                    println!(
+                        "{{\"ok\":true,\"bookmark\":{},\"url\":{}}}",
+                        json::escape(&title),
+                        json::escape(&url)
+                    );
+                    0
+                }
+                "list" => {
+                    if opts.json {
+                        let parts: Vec<String> = marks
+                            .iter()
+                            .map(|(t, u)| {
+                                format!(
+                                    "{{\"title\":{},\"url\":{}}}",
+                                    json::escape(t),
+                                    json::escape(u)
+                                )
+                            })
+                            .collect();
+                        println!("{{\"ok\":true,\"bookmarks\":[{}]}}", parts.join(","));
+                    } else if marks.is_empty() {
+                        println!("no bookmarks yet");
+                    } else {
+                        for (i, (t, u)) in marks.iter().enumerate() {
+                            println!("{} \"{}\" {}", i + 1, t, u);
+                        }
+                    }
+                    0
+                }
+                "open" => {
+                    let n: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(0);
+                    match marks.get(n.saturating_sub(1)) {
+                        Some((_, url)) if n >= 1 => navigate(opts, &url.clone(), None, true),
+                        _ => {
+                            eprintln!("cariin-cli: unknown bookmark {n}");
+                            1
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("cariin-cli: usage bookmark add|list|open [n]");
+                    1
+                }
+            }
+        }
+        "get" => cmd_get(opts, args),
+        "read" => cmd_read(opts, args),
+        "markdown" => match ensure_page(opts, args) {
+            Ok((session, html)) => {
+                let md = markdown_of(&html, &session.url, &session.title);
+                print_text_result(opts, "markdown", &md, "markdown");
+                0
+            }
+            Err(code) => code,
+        },
+        "readable" => match ensure_page(opts, args) {
+            Ok((_, html)) => {
+                let text = readable_of(&html);
+                print_text_result(opts, "text", &text, "readable");
+                0
+            }
+            Err(code) => code,
+        },
+        "outline" => match ensure_page(opts, args) {
+            Ok((_, html)) => {
+                print_outline(opts, &html);
+                0
+            }
+            Err(code) => code,
+        },
+        "feed" => cmd_feed(opts, args),
+        "sitemap" => cmd_sitemap(opts, args),
+        "timing" => cmd_timing(opts, args),
+        "doctor" => cmd_doctor(opts),
+        "skills" => cmd_skills(opts, args),
+        "state" => cmd_state(opts, args),
+        "batch" => cmd_batch(opts, args),
+        "assert" => cmd_assert(opts, args),
+        "wait" => cmd_wait(opts, args),
+        _ => {
+            print_help();
+            1
+        }
+    }
+}
+
+fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if std::env::var("CARIIN_CLI_BASE_DIR").is_err() {
+        if let Ok(dir) = std::env::var("CARIIN_CLI_DATA_DIR") {
+            std::env::set_var("CARIIN_CLI_BASE_DIR", dir);
+        }
+    }
+    let mut opts = Opts {
+        headless: false,
+        json: false,
+        ua: std::env::var("CARIIN_CLI_UA")
+            .unwrap_or_else(|_| format!("cariin-cli/{VERSION}")),
+        session: String::new(),
+        headers: Vec::new(),
+        proxy: String::new(),
+        retry: 0,
+        allowed_domains: Vec::new(),
+        max_output: 0,
+    };
+    let mut args: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut seen_verb = false;
+    while i < raw_args.len() {
+        let a = &raw_args[i];
+        if !seen_verb {
+            match a.as_str() {
+                "--headless" => opts.headless = true,
+                "--json" => opts.json = true,
+                "--ua" | "--session" | "--header" | "--proxy" | "--retry"
+                | "--allowed-domains" | "--max-output" => {
+                    match raw_args.get(i + 1) {
+                        Some(value) => {
+                            if a == "--header" && !value.contains(':') {
+                                eprintln!("cariin-cli: --header needs 'Name: value'");
+                                std::process::exit(1);
+                            }
+                            apply_global_flag(&mut opts, a, value);
+                            i += 1;
+                        }
+                        None => {
+                            eprintln!("cariin-cli: {a} needs a value");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                _ if a.starts_with("--ua=")
+                    || a.starts_with("--session=")
+                    || a.starts_with("--header=")
+                    || a.starts_with("--proxy=")
+                    || a.starts_with("--retry=")
+                    || a.starts_with("--allowed-domains=")
+                    || a.starts_with("--max-output=") =>
+                {
+                    let (flag, value) = a.split_once('=').unwrap();
+                    apply_global_flag(&mut opts, flag, value);
+                }
+                _ => {
+                    seen_verb = true;
+                    args.push(a.clone());
+                }
+            }
+        } else {
+            args.push(a.clone());
+        }
+        i += 1;
+    }
+    if args.is_empty() {
+        print_help();
+        std::process::exit(1);
+    }
+    if opts.max_output > 0 && std::env::var("CARIIN_CLI_MAX_APPLIED").is_err() {
+        let mut child_args: Vec<String> = Vec::new();
+        let mut j = 0;
+        let mut before_verb = true;
+        while j < raw_args.len() {
+            let a = &raw_args[j];
+            if before_verb && a == "--max-output" {
+                j += 2;
+                continue;
+            }
+            if before_verb && a.starts_with("--max-output=") {
+                j += 1;
+                continue;
+            }
+            if before_verb && !a.starts_with('-') {
+                before_verb = false;
+            }
+            child_args.push(a.clone());
+            j += 1;
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cariin-cli"));
+        match Command::new(exe)
+            .args(&child_args)
+            .env("CARIIN_CLI_MAX_APPLIED", "1")
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let total = stdout.chars().count();
+                if total > opts.max_output {
+                    let marker = format!("\n[truncated at {} chars]", opts.max_output);
+                    let keep = opts.max_output.saturating_sub(marker.chars().count());
+                    let kept: String = stdout.chars().take(keep).collect();
+                    print!("{kept}{marker}");
+                    if !marker.ends_with('\n') {
+                        println!();
+                    }
+                } else {
+                    print!("{stdout}");
+                }
+                let _ = std::io::stdout().flush();
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                std::process::exit(out.status.code().unwrap_or(1));
+            }
+            Err(e) => {
+                eprintln!("cariin-cli: max-output wrapper failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let verb = args[0].clone();
+    let rest: Vec<String> = args[1..].to_vec();
+    std::process::exit(dispatch(&opts, &verb, &rest));
+}

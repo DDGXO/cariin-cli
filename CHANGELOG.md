@@ -1,0 +1,63 @@
+# Changelog
+
+All notable changes to cariin-cli are documented here.
+Format follows Keep a Changelog.
+
+## [0.2.2] - 2026-12-13
+
+### Changed
+- Neutral wording in help text.
+
+## [0.2.1] - 2026-12-13
+
+### Added
+- GitHub Actions release workflow: every push to main publishes a
+  GitHub Release with the `cariin-cli-linux-x86_64` binary.
+
+## [0.2.0] - 2026-12-13
+
+### Added
+- Filtered snapshots: `snapshot -i` (interactive only) and
+  `snapshot -c` (compact), keeping original refs
+- `get text|value|count <ref>` and `get attr <name> <ref>`
+- Agent reading: `read [url]` with markdown negotiation, `markdown`,
+  `readable`, and `outline`
+- `feed` discovery and `sitemap <domain|url>`
+- Isolated `--session <name>` state and cookies, plus
+  `state save|load <file>`
+- Global `--header`, `--proxy`, `--retry`, `--allowed-domains`, and
+  `--max-output` flags
+- `timing <url>`, `doctor`, and `skills get core`
+- `batch`, `assert text|url|title`, and `wait --text|--url`
+- `table --csv` and `table --json`
+
+## [0.1.1] - 2026-12-13
+
+### Fixed
+- Headless pages now include HTML injected by page scripts, so
+  script-rendered paragraphs and links appear as items
+- Text item labels are shown in full instead of being truncated
+
+## [0.1.0] - 2026-12-13
+
+### Added
+- Headless reading: `text`, `links`, `images`, `meta`, `find`, `table`, `stats`
+- Session navigation: `back`, `forward`, `reload`, `history`
+- `kill` (aliases `stop`, `close`) ends the headless session and clears its state
+- `search` with results as clickable refs
+- `fill` and `submit` for simple GET and POST forms
+- `save`, `save-text`, `download`, `headers`
+- Persistent cookie jar with `cookies list|clear`
+- Local `bookmark add|list|open`
+- Global `--json` output and `--ua` user agent flags
+- `version` and full `help`
+
+### Fixed
+- Pages without headings or links, such as the current example.com,
+  now show paragraph text items instead of an empty page
+
+## [0.0.1] - 2026-12-13
+
+### Added
+- GUI socket mode and headless mode with `ping`, `open`, `snapshot`,
+  `page`, `click`, `tabs`
