@@ -3,6 +3,12 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.2.3] - 2026-12-13
+
+### Fixed
+- Release workflow runs once per push to main, with queued runs
+  serialized so releases cannot collide.
+
 ## [0.2.2] - 2026-12-13
 
 ### Changed
