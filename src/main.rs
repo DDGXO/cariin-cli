@@ -2702,69 +2702,149 @@ fn cmd_watch(opts: &Opts, args: &[String]) -> i32 {
         }
         gui_wait_settled(&prev_url, &target);
     }
-    let probe = "(()=>{const v=document.querySelector('video');const tracks=[...document.querySelectorAll('track')].map(t=>({src:t.src,kind:t.kind,srclang:t.srclang||'',label:t.label||''}));const links=[...document.querySelectorAll('a[href]')].map(a=>a.href).filter(h=>/\\.(vtt|srt)(\\?|$)/i.test(h));if(!v)return{found:false,title:document.title,url:location.href,tracks,links};try{if(isFinite(v.duration)&&v.duration>1)v.currentTime=0;}catch(e){}v.muted=true;const p=v.play();if(p&&p.catch)p.catch(()=>{});return{found:true,title:document.title,url:location.href,duration:isFinite(v.duration)?v.duration:0,src:v.currentSrc||v.src||'',tracks,links};})()";
-    let info = gui_eval(probe);
+    let probe = "(()=>{const v=document.querySelector('video');const tracks=[...document.querySelectorAll('track')].map(t=>({src:t.src,kind:t.kind,srclang:t.srclang||'',label:t.label||''}));const links=[...document.querySelectorAll('a[href]')].map(a=>a.href).filter(h=>/\\.(vtt|srt)(\\?|$)/i.test(h));if(!v)return{found:false,title:document.title,url:location.href,tracks,links};try{if(isFinite(v.duration)&&v.duration>1&&v.currentTime>1)v.currentTime=0;}catch(e){}v.muted=true;const p=v.play();if(p&&p.catch)p.catch(()=>{});return{found:true,title:document.title,url:location.href,duration:isFinite(v.duration)?v.duration:0,rs:v.readyState,src:v.currentSrc||v.src||'',tracks,links};})()";
     let (mut page_url, mut title, mut duration, mut media_src) = (String::new(), String::new(), 0.0f64, String::new());
     let mut caption_urls: Vec<String> = Vec::new();
     let mut found = false;
-    if let Some(v) = &info {
-        if let Some(o) = v.as_obj() {
-            found = matches!(o.get("found"), Some(JsonVal::Bool(true)));
-            page_url = o.get("url").and_then(JsonVal::as_str).unwrap_or("").into();
-            title = o.get("title").and_then(JsonVal::as_str).unwrap_or("").into();
-            duration = match o.get("duration") { Some(JsonVal::Num(n)) => *n, _ => 0.0 };
-            media_src = o.get("src").and_then(JsonVal::as_str).unwrap_or("").into();
-            if let Some(tracks) = o.get("tracks").and_then(JsonVal::as_arr) {
-                for t in tracks {
-                    if let Some(src) = t.as_obj().and_then(|m| m.get("src")).and_then(JsonVal::as_str) {
-                        if !src.is_empty() { caption_urls.push(src.to_string()); }
+    // The tab state flips to the target URL before the page commits,
+    // so a single probe can still read the previous page. Keep
+    // probing until the active page is the target (or a video is
+    // ready on it) and take title/duration from that page.
+    let target_url = if url.is_empty() { String::new() } else { normalize_url(&url) };
+    let probe_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(v) = gui_eval(probe) {
+            if let Some(o) = v.as_obj() {
+                let got_url = o.get("url").and_then(JsonVal::as_str).unwrap_or("").to_string();
+                let got_title = o.get("title").and_then(JsonVal::as_str).unwrap_or("").to_string();
+                let got_found = matches!(o.get("found"), Some(JsonVal::Bool(true)));
+                let got_dur = match o.get("duration") { Some(JsonVal::Num(n)) => *n, _ => 0.0 };
+                let on_target = target_url.is_empty()
+                    || got_url == target_url
+                    || got_url.starts_with(&target_url)
+                    || target_url.starts_with(&got_url) && !got_url.is_empty();
+                if on_target && !got_url.is_empty() {
+                    found = got_found;
+                    page_url = got_url;
+                    if !got_title.is_empty() { title = got_title; }
+                    if got_dur > 0.0 { duration = got_dur; }
+                    media_src = o.get("src").and_then(JsonVal::as_str).unwrap_or("").into();
+                    caption_urls.clear();
+                    if let Some(tracks) = o.get("tracks").and_then(JsonVal::as_arr) {
+                        for t in tracks {
+                            if let Some(src) = t.as_obj().and_then(|m| m.get("src")).and_then(JsonVal::as_str) {
+                                if !src.is_empty() { caption_urls.push(src.to_string()); }
+                            }
+                        }
+                    }
+                    if let Some(links) = o.get("links").and_then(JsonVal::as_arr) {
+                        for l in links {
+                            if let Some(h) = l.as_str() { caption_urls.push(h.to_string()); }
+                        }
+                    }
+                    // Done when the video is there with a real title,
+                    // or the target page settled without a video.
+                    let title_ready = !title.is_empty() && title != "- YouTube";
+                    if (found && (title_ready || duration > 0.0)) || std::time::Instant::now() >= probe_deadline {
+                        break;
                     }
                 }
             }
-            if let Some(links) = o.get("links").and_then(JsonVal::as_arr) {
-                for l in links {
-                    if let Some(h) = l.as_str() { caption_urls.push(h.to_string()); }
-                }
-            }
         }
+        if std::time::Instant::now() >= probe_deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
     }
     if page_url.is_empty() {
         let (u, t) = gui_active_tab().unwrap_or_default();
         page_url = u;
-        title = t;
+        if title.is_empty() { title = t; }
     }
     // Wait for the video to actually load and start playing before
     // capturing, so frames are not identical loading screens.
     if found {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wait_start = std::time::Instant::now();
+        let mut stable_title = 0u32;
+        let mut last_title = String::new();
         loop {
-            let state = gui_eval("(()=>{const v=document.querySelector('video');if(!v)return{rs:-1};if(v.paused){v.muted=true;const p=v.play();if(p&&p.catch)p.catch(()=>{});}return{rs:v.readyState,dur:isFinite(v.duration)?v.duration:0,ct:v.currentTime,paused:v.paused};})()");
+            let state = gui_eval("(()=>{const v=document.querySelector('video');if(!v)return{rs:-1,title:document.title,url:location.href};if(v.paused){v.muted=true;const p=v.play();if(p&&p.catch)p.catch(()=>{});}return{rs:v.readyState,dur:isFinite(v.duration)?v.duration:0,ct:v.currentTime,paused:v.paused,title:document.title,url:location.href};})()");
             let mut ready = false;
             if let Some(o) = state.as_ref().and_then(|v| v.as_obj()) {
                 let rs = match o.get("rs") { Some(JsonVal::Num(n)) => *n, _ => 0.0 };
                 if let Some(JsonVal::Num(d)) = o.get("dur") {
                     if *d > 0.0 { duration = *d; }
                 }
+                if let Some(t) = o.get("title").and_then(JsonVal::as_str) {
+                    if !t.is_empty() && t != "- YouTube" { title = t.to_string(); }
+                }
+                if let Some(u) = o.get("url").and_then(JsonVal::as_str) {
+                    if !u.is_empty() { page_url = u.to_string(); }
+                }
                 ready = rs >= 2.0;
             }
-            if ready || std::time::Instant::now() >= deadline {
+            // Placeholder titles flip to the real one shortly after
+            // load; require the same title on consecutive polls.
+            if title == last_title && !title.is_empty() && title != "- YouTube" {
+                stable_title += 1;
+            } else {
+                stable_title = 0;
+                last_title = title.clone();
+            }
+            if (ready && stable_title >= 3 && wait_start.elapsed() >= std::time::Duration::from_secs(3)) || std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
-    // Capture frames while the video plays.
+    // Final metadata refresh from the page the first frame shows.
+    if let Some(v) = gui_eval("(()=>{const v=document.querySelector('video');return{title:document.title,url:location.href,dur:v&&isFinite(v.duration)?v.duration:0};})()") {
+        if let Some(o) = v.as_obj() {
+            if let Some(t) = o.get("title").and_then(JsonVal::as_str) {
+                if !t.is_empty() && t != "- YouTube" { title = t.to_string(); }
+            }
+            if let Some(u) = o.get("url").and_then(JsonVal::as_str) {
+                if !u.is_empty() { page_url = u.to_string(); }
+            }
+            if let Some(JsonVal::Num(d)) = o.get("dur") {
+                if *d > 0.0 { duration = *d; }
+            }
+        }
+    }
+    // Capture frames while the video plays. Snapshots of a playing
+    // video are the heavy part, so keep at least a second between
+    // them, retry a failed snapshot once, and stop plainly if the
+    // GUI process died instead of reporting empty success.
+    let capture_interval = interval.max(1.0);
     let mut frames: Vec<String> = Vec::new();
     for n in 1..=frames_n {
+        if gui_command("ping").is_none() {
+            eprintln!("cariin-cli: GUI process died during watch after {} frame(s)", frames.len());
+            return 1;
+        }
         let path = out_dir.join(format!("frame-{n:03}.png"));
-        let resp = gui_command(&format!("screenshot {}", path.display()));
-        let ok = resp.as_deref().map(|r| r.contains("\"ok\":true")).unwrap_or(false);
-        if ok && path.exists() {
+        let mut ok = false;
+        for attempt in 0..2 {
+            let resp = gui_command(&format!("screenshot {}", path.display()));
+            ok = resp.as_deref().map(|r| r.contains("\"ok\":true")).unwrap_or(false) && path.exists();
+            if ok { break; }
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+        }
+        if ok {
             frames.push(path.display().to_string());
+        } else {
+            eprintln!("cariin-cli: screenshot failed for frame {n}");
         }
         if n < frames_n {
-            std::thread::sleep(std::time::Duration::from_secs_f64(interval));
+            std::thread::sleep(std::time::Duration::from_secs_f64(capture_interval));
         }
+    }
+    if frames.is_empty() {
+        eprintln!("cariin-cli: watch captured no frames; the GUI page could not be snapshotted");
+        return 1;
     }
     let _ = gui_eval("(()=>{const v=document.querySelector('video');if(v)v.pause();return true;})()");
 

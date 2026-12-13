@@ -3,6 +3,15 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.4.1] - 2026-12-13
+
+### Fixed
+- `watch` takes title and duration from the target page after it
+  loads and the video is ready, not from the previous page.
+- `watch` keeps at least a second between frame snapshots, retries
+  a failed snapshot once, and errors plainly if the GUI dies or no
+  frame could be captured.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
