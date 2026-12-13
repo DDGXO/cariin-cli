@@ -3,6 +3,14 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.2.5] - 2026-12-13
+
+### Fixed
+- GUI click waits for the destination page to load before returning
+  its URL and title, so `page` right after a click shows the
+  destination instead of an empty or origin page. Clicks that do not
+  navigate return after a short grace period.
+
 ## [0.2.4] - 2026-12-13
 
 ### Fixed

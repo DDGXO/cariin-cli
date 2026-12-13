@@ -2223,6 +2223,120 @@ fn gui_wait_settled(prev_url: &str, target: &str) -> Option<(String, String)> {
     }
 }
 
+fn gui_items_signature(items: &[(String, String, String, String)]) -> String {
+    items
+        .iter()
+        .map(|(r, k, l, h)| format!("{r}|{k}|{l}|{h}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Destination URL a click is expected to navigate to, when it is known
+// before clicking: a page link href, or a window tab/essential URL.
+// Window buttons and page buttons return None.
+fn gui_click_expected(
+    click_ref: &str,
+    prev_url: &str,
+    prev_items: &[(String, String, String, String)],
+) -> Option<String> {
+    if click_ref.starts_with("@p") {
+        let (_, kind, _, href) = prev_items.iter().find(|(r, _, _, _)| r == click_ref)?;
+        if kind == "link"
+            && (href.starts_with("http://") || href.starts_with("https://"))
+            && href.split('#').next() != prev_url.split('#').next()
+        {
+            return Some(href.clone());
+        }
+        return None;
+    }
+    if click_ref.starts_with("@e") {
+        let resp = gui_command("snapshot")?;
+        let val = json::parse(&resp)?;
+        let refs = val.as_obj()?.get("refs")?.as_arr()?;
+        for item in refs {
+            let o = item.as_obj()?;
+            if o.get("ref").and_then(JsonVal::as_str) == Some(click_ref) {
+                let kind = o.get("kind").and_then(JsonVal::as_str).unwrap_or("");
+                let url = o.get("url").and_then(JsonVal::as_str).unwrap_or("");
+                if matches!(kind, "tab" | "essential")
+                    && !url.is_empty()
+                    && url != prev_url
+                    && url != "cariin://newtab"
+                {
+                    return Some(url.to_string());
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+// Wait after a GUI click. A click that navigates must not return until
+// the destination URL/title is active and its page items are readable
+// and stable across consecutive polls, so `page` right after the click
+// shows the destination, never an empty or origin page. A click that
+// does not navigate (window button, toggle) returns after a short
+// grace period with no change instead of waiting out the timeout.
+fn gui_wait_click(
+    prev_url: &str,
+    prev_title: &str,
+    prev_sig: &str,
+    expected: Option<&str>,
+) -> Option<(String, String)> {
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(15);
+    let grace = start + std::time::Duration::from_millis(1200);
+    let mut last: Option<(String, String)> = None;
+    let mut stable = 0u32;
+    loop {
+        let now = std::time::Instant::now();
+        if let Some((url, title)) = gui_active_tab() {
+            let items = gui_page_items();
+            let sig = items
+                .as_ref()
+                .map(|it| gui_items_signature(it))
+                .unwrap_or_default();
+            let item_count = items.as_ref().map(|it| it.len()).unwrap_or(0);
+            let changed = url != prev_url
+                || title != prev_title
+                || sig != prev_sig
+                || (item_count == 0 && !prev_sig.is_empty());
+            let navigated = match expected {
+                Some(target) => {
+                    url == target || url.starts_with(target) || url != prev_url
+                }
+                None => changed,
+            };
+            if navigated {
+                if !url.is_empty() && url != "cariin://newtab" && item_count > 0 {
+                    let key = (url.clone(), sig);
+                    if last.as_ref() == Some(&key) {
+                        stable += 1;
+                    } else {
+                        stable = 0;
+                        last = Some(key);
+                    }
+                    if stable >= 2 {
+                        return Some((url, title));
+                    }
+                } else {
+                    stable = 0;
+                    last = None;
+                }
+            } else if expected.is_none() && now >= grace {
+                return Some((url, title));
+            }
+        } else if expected.is_none() && now >= grace {
+            return gui_active_tab();
+        }
+        if now >= deadline {
+            return gui_active_tab();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
 // Read verbs served from the live GUI page. Never falls back to the
 // headless session: if the GUI is up but has no page, that is an error.
 fn gui_read(opts: &Opts, verb: &str, rest: &[String]) -> Option<i32> {
@@ -2467,19 +2581,34 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
         } else {
             format!("{verb} {}", rest.join(" "))
         };
-        let prev_url = gui_active_tab().map(|(u, _)| u).unwrap_or_default();
+        let (prev_url, prev_title) = gui_active_tab().unwrap_or_default();
+        let click_prev_items = if verb == "click" {
+            gui_page_items().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let click_expected = if verb == "click" {
+            gui_click_expected(rest.first().map(String::as_str).unwrap_or(""), &prev_url, &click_prev_items)
+        } else {
+            None
+        };
         if let Some(resp) = gui_command(&cmd) {
             let ok = json::parse(&resp)
                 .and_then(|v| v.as_obj().and_then(|o| o.get("ok").cloned()))
                 .map(|v| matches!(v, JsonVal::Bool(true)))
                 .unwrap_or(false);
             if ok && (verb == "open" || verb == "click") {
-                let target = if verb == "open" {
-                    normalize_url(&rest.join(" "))
+                let settled = if verb == "open" {
+                    gui_wait_settled(&prev_url, &normalize_url(&rest.join(" ")))
                 } else {
-                    String::new()
+                    gui_wait_click(
+                        &prev_url,
+                        &prev_title,
+                        &gui_items_signature(&click_prev_items),
+                        click_expected.as_deref(),
+                    )
                 };
-                if let Some((url, title)) = gui_wait_settled(&prev_url, &target) {
+                if let Some((url, title)) = settled {
                     if opts.json {
                         println!(
                             "{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"title\":{}}}",
