@@ -44,7 +44,7 @@ struct Opts {
     allowed_domains: Vec<String>,
     max_output: usize,
     compact: bool,
-    cursor: bool,
+    cursor: Option<bool>,
     trusted: bool,
 }
 
@@ -4300,10 +4300,10 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
     if verb == "click" {
         owned_rest.retain(|a| {
             if a == "--cursor" {
-                owned_opts.cursor = true;
+                owned_opts.cursor = Some(true);
                 false
             } else if a == "--no-cursor" {
-                owned_opts.cursor = false;
+                owned_opts.cursor = Some(false);
                 false
             } else if a == "--trusted" {
                 owned_opts.trusted = true;
@@ -4537,7 +4537,7 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
         let cmd = if verb == "click" && !rest.is_empty() {
             format!(
                 "click {}{}{}",
-                if opts.cursor { "--cursor " } else { "--no-cursor " },
+                match opts.cursor { Some(true) => "--cursor ", Some(false) => "--no-cursor ", None => "" },
                 if opts.trusted { "--trusted " } else { "--no-trusted " },
                 rest.join(" ")
             )
@@ -4627,8 +4627,8 @@ fn cmd_batch(opts: &Opts, args: &[String]) -> i32 {
                     "--headless" => sub_opts.headless = true,
                     "--json" => sub_opts.json = true,
                     "--compact" | "-c" => sub_opts.compact = true,
-                    "--cursor" => sub_opts.cursor = true,
-                    "--no-cursor" => sub_opts.cursor = false,
+                    "--cursor" => sub_opts.cursor = Some(true),
+                    "--no-cursor" => sub_opts.cursor = Some(false),
                     "--trusted" => sub_opts.trusted = true,
                     "--no-trusted" => sub_opts.trusted = false,
                     "--ua" | "--session" | "--header" | "--proxy" | "--retry"
@@ -4866,10 +4866,10 @@ fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
                     local.compact = true;
                     false
                 } else if a.as_str() == "--cursor" {
-                    local.cursor = true;
+                    local.cursor = Some(true);
                     false
                 } else if a.as_str() == "--no-cursor" {
-                    local.cursor = false;
+                    local.cursor = Some(false);
                     false
                 } else if a.as_str() == "--trusted" {
                     local.trusted = true;
@@ -5616,7 +5616,7 @@ fn main() {
         allowed_domains: Vec::new(),
         max_output: 0,
         compact: false,
-        cursor: cursor_env(),
+        cursor: if cursor_env() { Some(true) } else { None },
         trusted: true,
     };
     let mut args: Vec<String> = Vec::new();
@@ -5629,10 +5629,10 @@ fn main() {
                 "--headless" => opts.headless = true,
                 "--json" => opts.json = true,
                 "--compact" | "-c" => opts.compact = true,
-                "--cursor" => opts.cursor = true,
+                "--cursor" => opts.cursor = Some(true),
                 "--trusted" => opts.trusted = true,
                 "--no-trusted" => opts.trusted = false,
-                "--no-cursor" => opts.cursor = false,
+                "--no-cursor" => opts.cursor = Some(false),
                 "--ua" | "--session" | "--header" | "--proxy" | "--retry"
                 | "--allowed-domains" | "--max-output" => {
                     match raw_args.get(i + 1) {

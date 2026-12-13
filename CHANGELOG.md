@@ -3,6 +3,13 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.5.4] - 2026-12-13
+
+### Changed
+- The agent cursor flag is tri-state: without `--cursor`,
+  `--no-cursor`, or `CARIIN_AGENT_CURSOR`, the GUI Settings
+  Agent Cursor toggle decides. Default stays off.
+
 ## [0.5.3] - 2026-12-13
 
 ### Fixed
