@@ -3,6 +3,16 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.4.0] - 2026-12-13
+
+### Added
+- `watch [url] [--frames N] [--interval secs] [--out folder]` plays a
+  video in the GUI window, saves PNG frames at the interval, and
+  writes the caption track as a timestamped transcript. Falls back to
+  yt-dlp/ffmpeg audio and local whisper.cpp when available, and
+  reports plainly when no transcript is available. Headless works for
+  direct media URLs with ffmpeg.
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed

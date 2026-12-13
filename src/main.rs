@@ -110,6 +110,7 @@ search <query>        web search, results as clickable refs\n\n\
 Act:\n  \
 eval <js>             run JavaScript in the GUI page, print JSON result\n  \
 screenshot [path]     save a PNG of the GUI page (default screenshot.png)\n  \
+watch [url] [--frames N] [--interval secs] [--out folder]\n                        watch a video: play it in the GUI, save PNG\n                        frames at an interval, pull the caption\n                        transcript; no url watches the active page\n  \
 fill <ref> <text>     fill a form input ref\n  \
 submit [ref]          submit the filled form (GET or POST)\n  \
 save <file>           save page HTML\n  \
@@ -1934,6 +1935,9 @@ get text|value|count @pN, get attr <name> @pN, stats, headers <url>,\n\
 timing <url>, search <query>.\n\n\
 Act: fill @pN <text>, submit [ref], save <file>, save-text <file>,\n\
 eval <js> and screenshot [path] run in the GUI window only; headless\n\
+watch [url] [--frames N] [--interval secs] [--out folder] plays a video\n\
+in the GUI, saves PNG frames to look at one by one, and writes the\n\
+caption transcript to transcript.txt in the out folder.\n\
 mode has no JavaScript engine and no rendered page, so both fail with\n\
 an explicit error there.\n\
 download <ref|url> [file], cookies list|clear, bookmark add|list|open [n],\n\
@@ -2496,7 +2500,360 @@ fn gui_read(opts: &Opts, verb: &str, rest: &[String]) -> Option<i32> {
 }
 
 
+// Watch a video the way an agent can: open the page in the GUI, play
+// the video, capture PNG frames at an interval for the agent to look
+// at one by one, and pull the caption track as a timestamped
+// transcript. No caption track: fall back to yt-dlp/ffmpeg audio plus
+// a local whisper.cpp binary when they exist, and say so plainly when
+// they do not.
+fn gui_eval(js: &str) -> Option<JsonVal> {
+    let resp = gui_command(&format!("eval {js}"))?;
+    let val = json::parse(&resp)?;
+    let obj = val.as_obj()?;
+    if !matches!(obj.get("ok"), Some(JsonVal::Bool(true))) {
+        return None;
+    }
+    obj.get("result").cloned()
+}
+
+fn which(bin: &str) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {bin}"))
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn clean_captions(raw: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut stamp = String::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t == "WEBVTT" || t.starts_with("NOTE") || t.starts_with("Kind:") || t.starts_with("Language:") {
+            continue;
+        }
+        if t.contains("-->") {
+            let start = t.split("-->").next().unwrap_or("").trim().replace(',', ".");
+            stamp = start.trim_start_matches("00:").to_string();
+            continue;
+        }
+        if t.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let mut text = String::new();
+        let mut in_tag = false;
+        for c in t.chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => text.push(c),
+                _ => {}
+            }
+        }
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        let entry = if stamp.is_empty() {
+            text
+        } else {
+            format!("[{stamp}] {text}")
+        };
+        if out.last().map(|l: &String| l.rsplit("] ").next().unwrap_or(l)) != Some(entry.rsplit("] ").next().unwrap_or(&entry)) {
+            out.push(entry);
+        }
+    }
+    out.join("\n")
+}
+
+fn download_to(opts: &Opts, url: &str, dest: &std::path::Path) -> bool {
+    let mut cmd = curl_base(opts);
+    cmd.arg("-o").arg(dest).arg(url);
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+        && std::fs::metadata(dest).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+fn whisper_transcribe(audio: &std::path::Path, out_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let bin = ["whisper-cli", "whisper-cpp", "whisper"]
+        .into_iter()
+        .find(|b| which(b))?;
+    let model = std::env::var("WHISPER_MODEL").ok()?;
+    let prefix = out_dir.join("transcript");
+    let ok = Command::new(bin)
+        .arg("-m").arg(&model)
+        .arg("-f").arg(audio)
+        .arg("-otxt")
+        .arg("-of").arg(&prefix)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let txt = out_dir.join("transcript.txt");
+    if ok && txt.exists() { Some(txt) } else { None }
+}
+
+fn watch_json(
+    mode: &str,
+    url: &str,
+    title: &str,
+    duration: f64,
+    frames: &[String],
+    transcript: Option<&std::path::Path>,
+    transcript_status: &str,
+    audio: Option<&std::path::Path>,
+) -> String {
+    let frames_json: Vec<String> = frames.iter().map(|f| json::escape(f)).collect();
+    let transcript_json = transcript
+        .map(|p| json::escape(&p.display().to_string()))
+        .unwrap_or_else(|| "null".into());
+    let audio_json = audio
+        .map(|p| json::escape(&p.display().to_string()))
+        .unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"ok\":true,\"mode\":{},\"url\":{},\"title\":{},\"duration\":{},\"frames\":[{}],\"transcript\":{},\"transcript_status\":{},\"audio\":{}}}",
+        json::escape(mode),
+        json::escape(url),
+        json::escape(title),
+        if duration.is_finite() && duration > 0.0 { format!("{duration:.1}") } else { "null".into() },
+        frames_json.join(","),
+        transcript_json,
+        json::escape(transcript_status),
+        audio_json
+    )
+}
+
+fn cmd_watch(opts: &Opts, args: &[String]) -> i32 {
+    let mut url = String::new();
+    let mut frames_n: usize = 6;
+    let mut interval: f64 = 2.0;
+    let mut out_dir = PathBuf::from("watch-frames");
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--frames" => { i += 1; frames_n = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(6).clamp(1, 120); }
+            "--interval" => { i += 1; interval = args.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(2.0).clamp(0.2, 120.0); }
+            "--out" => { i += 1; if let Some(v) = args.get(i) { out_dir = PathBuf::from(v); } }
+            a if a.starts_with("--frames=") => frames_n = a[9..].parse().unwrap_or(6),
+            a if a.starts_with("--interval=") => interval = a[11..].parse().unwrap_or(2.0),
+            a if a.starts_with("--out=") => out_dir = PathBuf::from(&a[6..]),
+            a => { if url.is_empty() { url = a.to_string(); } }
+        }
+        i += 1;
+    }
+    if !out_dir.is_absolute() {
+        out_dir = std::env::current_dir().unwrap_or_default().join(&out_dir);
+    }
+    if std::fs::create_dir_all(&out_dir).is_err() {
+        eprintln!("cariin-cli: cannot create {}", out_dir.display());
+        return 1;
+    }
+    let media_ext = [".mp4", ".webm", ".mov", ".mkv", ".mp3", ".wav", ".m4a", ".ogg"];
+    let is_media = media_ext.iter().any(|e| url.to_lowercase().split('?').next().unwrap_or("").ends_with(e));
+
+    if opts.headless {
+        if !(is_media && which("ffmpeg")) {
+            eprintln!("cariin-cli: watch needs the GUI window to play the video and capture frames; headless only works for a direct media URL when ffmpeg is installed. Start cariin-linux and run without --headless");
+            return 1;
+        }
+        let ext = url.to_lowercase().rsplit('.').next().unwrap_or("mp4").split('?').next().unwrap_or("mp4").to_string();
+        let media = out_dir.join(format!("media.{ext}"));
+        if !download_to(opts, &normalize_url(&url), &media) {
+            eprintln!("cariin-cli: could not download {url}");
+            return 1;
+        }
+        let pattern = out_dir.join("frame-%03d.png");
+        let _ = Command::new("ffmpeg")
+            .args(["-y", "-i"]).arg(&media)
+            .args(["-vf", &format!("fps=1/{interval}"), "-frames:v", &frames_n.to_string()])
+            .arg(&pattern)
+            .output();
+        let mut frames: Vec<String> = Vec::new();
+        for n in 1..=frames_n {
+            let p = out_dir.join(format!("frame-{n:03}.png"));
+            if p.exists() { frames.push(p.display().to_string()); }
+        }
+        let audio = out_dir.join("audio.wav");
+        let has_audio = Command::new("ffmpeg")
+            .args(["-y", "-i"]).arg(&media)
+            .args(["-vn", "-ar", "16000", "-ac", "1"]).arg(&audio)
+            .output().map(|o| o.status.success()).unwrap_or(false) && audio.exists();
+        let transcript = if has_audio { whisper_transcribe(&audio, &out_dir) } else { None };
+        let status = if transcript.is_some() {
+            "transcribed locally with whisper.cpp"
+        } else if has_audio {
+            "no caption track; audio saved, local transcription needs a whisper.cpp binary and WHISPER_MODEL"
+        } else {
+            "no caption track and no audio stream"
+        };
+        println!("{}", watch_json("headless", &url, "", 0.0, &frames, transcript.as_deref(), status, if has_audio { Some(&audio) } else { None }));
+        return 0;
+    }
+
+    if gui_command("ping").is_none() {
+        eprintln!("cariin-cli: watch needs the GUI window, but Cariin is not running; start cariin-linux first");
+        return 1;
+    }
+    if !url.is_empty() {
+        let target = normalize_url(&url);
+        let (prev_url, _) = gui_active_tab().unwrap_or_default();
+        if gui_command(&format!("open {target}")).is_none() {
+            eprintln!("cariin-cli: could not open {target}");
+            return 1;
+        }
+        gui_wait_settled(&prev_url, &target);
+    }
+    let probe = "(()=>{const v=document.querySelector('video');const tracks=[...document.querySelectorAll('track')].map(t=>({src:t.src,kind:t.kind,srclang:t.srclang||'',label:t.label||''}));const links=[...document.querySelectorAll('a[href]')].map(a=>a.href).filter(h=>/\\.(vtt|srt)(\\?|$)/i.test(h));if(!v)return{found:false,title:document.title,url:location.href,tracks,links};try{if(isFinite(v.duration)&&v.duration>1)v.currentTime=0;}catch(e){}v.muted=true;const p=v.play();if(p&&p.catch)p.catch(()=>{});return{found:true,title:document.title,url:location.href,duration:isFinite(v.duration)?v.duration:0,src:v.currentSrc||v.src||'',tracks,links};})()";
+    let info = gui_eval(probe);
+    let (mut page_url, mut title, mut duration, mut media_src) = (String::new(), String::new(), 0.0f64, String::new());
+    let mut caption_urls: Vec<String> = Vec::new();
+    let mut found = false;
+    if let Some(v) = &info {
+        if let Some(o) = v.as_obj() {
+            found = matches!(o.get("found"), Some(JsonVal::Bool(true)));
+            page_url = o.get("url").and_then(JsonVal::as_str).unwrap_or("").into();
+            title = o.get("title").and_then(JsonVal::as_str).unwrap_or("").into();
+            duration = match o.get("duration") { Some(JsonVal::Num(n)) => *n, _ => 0.0 };
+            media_src = o.get("src").and_then(JsonVal::as_str).unwrap_or("").into();
+            if let Some(tracks) = o.get("tracks").and_then(JsonVal::as_arr) {
+                for t in tracks {
+                    if let Some(src) = t.as_obj().and_then(|m| m.get("src")).and_then(JsonVal::as_str) {
+                        if !src.is_empty() { caption_urls.push(src.to_string()); }
+                    }
+                }
+            }
+            if let Some(links) = o.get("links").and_then(JsonVal::as_arr) {
+                for l in links {
+                    if let Some(h) = l.as_str() { caption_urls.push(h.to_string()); }
+                }
+            }
+        }
+    }
+    if page_url.is_empty() {
+        let (u, t) = gui_active_tab().unwrap_or_default();
+        page_url = u;
+        title = t;
+    }
+    // Wait for the video to actually load and start playing before
+    // capturing, so frames are not identical loading screens.
+    if found {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let state = gui_eval("(()=>{const v=document.querySelector('video');if(!v)return{rs:-1};if(v.paused){v.muted=true;const p=v.play();if(p&&p.catch)p.catch(()=>{});}return{rs:v.readyState,dur:isFinite(v.duration)?v.duration:0,ct:v.currentTime,paused:v.paused};})()");
+            let mut ready = false;
+            if let Some(o) = state.as_ref().and_then(|v| v.as_obj()) {
+                let rs = match o.get("rs") { Some(JsonVal::Num(n)) => *n, _ => 0.0 };
+                if let Some(JsonVal::Num(d)) = o.get("dur") {
+                    if *d > 0.0 { duration = *d; }
+                }
+                ready = rs >= 2.0;
+            }
+            if ready || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+    // Capture frames while the video plays.
+    let mut frames: Vec<String> = Vec::new();
+    for n in 1..=frames_n {
+        let path = out_dir.join(format!("frame-{n:03}.png"));
+        let resp = gui_command(&format!("screenshot {}", path.display()));
+        let ok = resp.as_deref().map(|r| r.contains("\"ok\":true")).unwrap_or(false);
+        if ok && path.exists() {
+            frames.push(path.display().to_string());
+        }
+        if n < frames_n {
+            std::thread::sleep(std::time::Duration::from_secs_f64(interval));
+        }
+    }
+    let _ = gui_eval("(()=>{const v=document.querySelector('video');if(v)v.pause();return true;})()");
+
+    // Transcript: caption track first, then yt-dlp subtitles, then
+    // audio plus local whisper.cpp. Never invent a transcript.
+    let mut transcript: Option<PathBuf> = None;
+    let mut audio: Option<PathBuf> = None;
+    let mut status = String::new();
+    for cap in &caption_urls {
+        let raw_path = out_dir.join("captions.vtt");
+        if download_to(opts, cap, &raw_path) {
+            if let Ok(raw) = std::fs::read_to_string(&raw_path) {
+                let cleaned = clean_captions(&raw);
+                if !cleaned.trim().is_empty() {
+                    let tp = out_dir.join("transcript.txt");
+                    if std::fs::write(&tp, format!("{cleaned}\n")).is_ok() {
+                        transcript = Some(tp);
+                        status = "caption track from the page".into();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if transcript.is_none() && which("yt-dlp") && !page_url.is_empty() {
+        let _ = Command::new("yt-dlp")
+            .args(["--write-auto-subs", "--write-subs", "--sub-format", "vtt", "--skip-download", "-o"])
+            .arg(out_dir.join("sub"))
+            .arg(&page_url)
+            .output();
+        if let Ok(entries) = std::fs::read_dir(&out_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "vtt").unwrap_or(false) {
+                    if let Ok(raw) = std::fs::read_to_string(&p) {
+                        let cleaned = clean_captions(&raw);
+                        if !cleaned.trim().is_empty() {
+                            let tp = out_dir.join("transcript.txt");
+                            if std::fs::write(&tp, format!("{cleaned}\n")).is_ok() {
+                                transcript = Some(tp);
+                                status = "subtitles fetched with yt-dlp".into();
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if transcript.is_none() {
+        let audio_path = out_dir.join("audio.wav");
+        let mut got_audio = false;
+        if which("yt-dlp") && !page_url.is_empty() {
+            got_audio = Command::new("yt-dlp")
+                .args(["-x", "--audio-format", "wav", "-o"])
+                .arg(out_dir.join("audio.%(ext)s"))
+                .arg(&page_url)
+                .output().map(|o| o.status.success()).unwrap_or(false) && audio_path.exists();
+        }
+        if !got_audio && which("ffmpeg") && !media_src.is_empty() && !media_src.starts_with("blob:") {
+            got_audio = Command::new("ffmpeg")
+                .args(["-y", "-i", &media_src, "-vn", "-ar", "16000", "-ac", "1"])
+                .arg(&audio_path)
+                .output().map(|o| o.status.success()).unwrap_or(false) && audio_path.exists();
+        }
+        if got_audio {
+            audio = Some(audio_path.clone());
+            transcript = whisper_transcribe(&audio_path, &out_dir);
+            status = if transcript.is_some() {
+                "transcribed locally with whisper.cpp".into()
+            } else {
+                "no caption track; audio saved, local transcription needs a whisper.cpp binary and WHISPER_MODEL".into()
+            };
+        } else {
+            status = if found {
+                "no caption track found, and audio could not be extracted (needs yt-dlp or ffmpeg with a direct media source)".into()
+            } else {
+                "no video element found on the page; frames show the page as-is".into()
+            };
+        }
+    }
+    println!("{}", watch_json("gui", &page_url, &title, duration, &frames, transcript.as_deref(), &status, audio.as_deref()));
+    0
+}
+
 fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
+    if verb == "watch" {
+        return cmd_watch(opts, rest);
+    }
     if matches!(verb, "eval" | "screenshot") {
         if opts.headless {
             eprintln!(

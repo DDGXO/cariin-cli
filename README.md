@@ -56,6 +56,7 @@ cariin-cli --json --headless stats
 cariin-cli --ua "MyAgent/1.0" --headless open https://example.com
 cariin-cli eval "document.title"   # GUI window only
 cariin-cli screenshot page.png      # GUI window only
+cariin-cli watch <url> --frames 8 --interval 3 --out watch-frames
 cariin-cli version
 cariin-cli help
 ```
@@ -64,6 +65,15 @@ cariin-cli help
 result; `screenshot [path]` saves a PNG of the visible GUI page. Both
 need the GUI window and fail with an explicit error in headless mode,
 which has no JavaScript engine or rendered page.
+
+`watch [url] [--frames N] [--interval secs] [--out folder]` plays a
+video in the GUI window, saves PNG frames at the interval, and writes
+the caption track as a timestamped `transcript.txt` in the out folder.
+No URL watches the active page. The JSON reply lists frame paths, URL,
+title, duration, and transcript status. Without captions it tries
+`yt-dlp`/`ffmpeg` audio plus local whisper.cpp when available, and
+says plainly when no transcript is available. Headless `watch` only
+works for a direct media URL with `ffmpeg` installed.
 
 `open` prints the page items with refs like `@p1`. `click @p1` follows
 that link. `kill` (aliases `stop`, `close`) ends the headless session
