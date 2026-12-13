@@ -3,6 +3,12 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.3.1] - 2026-12-13
+
+### Fixed
+- Release workflow accepts the static-pie wording when verifying the
+  musl binary is static.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
