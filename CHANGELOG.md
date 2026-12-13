@@ -3,6 +3,13 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.2.4] - 2026-12-13
+
+### Fixed
+- GUI open and click wait for the page to load before returning.
+- GUI read commands read the live window page, never a stale headless session.
+- links and images keep the same @p numbering as page and snapshot, in text and JSON output.
+
 ## [0.2.3] - 2026-12-13
 
 ### Fixed

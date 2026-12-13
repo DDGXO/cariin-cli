@@ -568,7 +568,7 @@ fn parse_page(html: &str, base_url: &str) -> (String, Vec<Item>) {
         if tag.closing
             || !matches!(
                 tag.name.as_str(),
-                "h1" | "h2" | "h3" | "a" | "button" | "input" | "textarea" | "select" | "p" | "li"
+                "h1" | "h2" | "h3" | "a" | "button" | "input" | "textarea" | "select" | "p" | "li" | "img"
             )
         {
             continue;
@@ -578,9 +578,12 @@ fn parse_page(html: &str, base_url: &str) -> (String, Vec<Item>) {
             "a" => "link",
             "input" | "textarea" | "select" => "input",
             "p" | "li" => "text",
+            "img" => "image",
             _ => "button",
         };
-        let href = if tag.name == "a" {
+        let href = if tag.name == "img" {
+            resolve_url(base_url, &attr(&tag.full, "src"))
+        } else if tag.name == "a" {
             let raw = attr(&tag.full, "href");
             let resolved = resolve_url(base_url, &raw);
             if resolved.contains("duckduckgo.com/l/?") || resolved.contains("uddg=") {
@@ -612,6 +615,9 @@ fn parse_page(html: &str, base_url: &str) -> (String, Vec<Item>) {
             if label.is_empty() {
                 label = input_type.clone();
             }
+        } else if tag.name == "img" {
+            label = attr(&tag.full, "alt");
+            if label.is_empty() { label = "image".into(); }
         } else {
             label = inner_text(html, &lower, &tag);
             if label.is_empty() {
@@ -621,7 +627,7 @@ fn parse_page(html: &str, base_url: &str) -> (String, Vec<Item>) {
                 label = attr(&tag.full, "title");
             }
         }
-        if label.is_empty() || (kind == "link" && href.is_empty()) {
+        if label.is_empty() || ((kind == "link" || kind == "image") && href.is_empty()) {
             continue;
         }
         if kind == "text" && label.chars().count() < 3 {
@@ -645,6 +651,22 @@ fn parse_page(html: &str, base_url: &str) -> (String, Vec<Item>) {
         });
     }
     (title, items)
+}
+
+fn items_json_indexed(items: &[(usize, &Item)]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|(i, it)| {
+            format!(
+                r#"{{"ref":"@p{}","kind":{},"label":{},"href":{}}}"#,
+                i + 1,
+                json::escape(&it.kind),
+                json::escape(&it.label),
+                json::escape(&it.href)
+            )
+        })
+        .collect();
+    format!("[{}]", parts.join(","))
 }
 
 fn items_json(items: &[Item]) -> String {
@@ -2125,6 +2147,236 @@ fn split_command_line(line: &str) -> Vec<String> {
     out
 }
 
+fn gui_active_tab() -> Option<(String, String)> {
+    let resp = gui_command("tabs")?;
+    let val = json::parse(&resp)?;
+    let tabs = val.as_obj()?.get("tabs")?.as_arr()?;
+    for t in tabs {
+        let o = t.as_obj()?;
+        let active = matches!(o.get("active"), Some(JsonVal::Bool(true)));
+        if active || tabs.len() == 1 {
+            return Some((
+                o.get("url").and_then(JsonVal::as_str).unwrap_or("").into(),
+                o.get("title").and_then(JsonVal::as_str).unwrap_or("").into(),
+            ));
+        }
+    }
+    None
+}
+
+fn gui_page_items() -> Option<Vec<(String, String, String, String)>> {
+    let resp = gui_command("page")?;
+    let val = json::parse(&resp)?;
+    let obj = val.as_obj()?;
+    if !matches!(obj.get("ok"), Some(JsonVal::Bool(true))) {
+        return None;
+    }
+    let items = obj.get("items")?.as_arr()?;
+    Some(
+        items
+            .iter()
+            .filter_map(|it| {
+                let o = it.as_obj()?;
+                Some((
+                    o.get("ref").and_then(JsonVal::as_str).unwrap_or("").into(),
+                    o.get("kind").and_then(JsonVal::as_str).unwrap_or("").into(),
+                    o.get("label").and_then(JsonVal::as_str).unwrap_or("").into(),
+                    o.get("href").and_then(JsonVal::as_str).unwrap_or("").into(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+// Wait until the GUI page has actually loaded: active URL/title known,
+// page items readable, and the same URL+item count seen on consecutive
+// polls. Returns the settled (url, title).
+fn gui_wait_settled(prev_url: &str, target: &str) -> Option<(String, String)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut last: Option<(String, usize)> = None;
+    let mut stable = 0u32;
+    loop {
+        if let Some((url, title)) = gui_active_tab() {
+            let on_target = target.is_empty()
+                || url == target
+                || url.starts_with(target)
+                || (!prev_url.is_empty() && url != prev_url);
+            if on_target && !url.is_empty() && url != "cariin://newtab" {
+                if let Some(items) = gui_page_items() {
+                    let key = (url.clone(), items.len());
+                    if last.as_ref() == Some(&key) {
+                        stable += 1;
+                    } else {
+                        stable = 0;
+                        last = Some(key);
+                    }
+                    if stable >= 2 {
+                        return Some((url, title));
+                    }
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return gui_active_tab();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+// Read verbs served from the live GUI page. Never falls back to the
+// headless session: if the GUI is up but has no page, that is an error.
+fn gui_read(opts: &Opts, verb: &str, rest: &[String]) -> Option<i32> {
+    gui_command("ping")?;
+    let items = match gui_page_items() {
+        Some(items) => items,
+        None => {
+            eprintln!("cariin-cli: GUI is running but no web page is loaded");
+            return Some(1);
+        }
+    };
+    let (url, title) = gui_active_tab().unwrap_or_default();
+    let arg = rest.join(" ");
+    let text_lines: Vec<String> = items
+        .iter()
+        .filter(|(_, k, _, _)| matches!(k.as_str(), "heading" | "text" | "link" | "button"))
+        .map(|(_, _, l, _)| l.clone())
+        .collect();
+    match verb {
+        "text" | "read" | "readable" => {
+            let text = text_lines.join("\n");
+            if opts.json {
+                println!(
+                    "{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"title\":{},\"text\":{}}}",
+                    json::escape(&url),
+                    json::escape(&title),
+                    json::escape(&text)
+                );
+            } else {
+                println!("{text}");
+            }
+            Some(0)
+        }
+        "markdown" => {
+            let mut out = format!("# {title}\n\n");
+            for (_, kind, label, href) in &items {
+                match kind.as_str() {
+                    "heading" => out.push_str(&format!("## {label}\n\n")),
+                    "link" => out.push_str(&format!("[{label}]({href})\n\n")),
+                    "image" => out.push_str(&format!("![{label}]({href})\n\n")),
+                    "text" => out.push_str(&format!("{label}\n\n")),
+                    _ => {}
+                }
+            }
+            if opts.json {
+                println!(
+                    "{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"markdown\":{}}}",
+                    json::escape(&url),
+                    json::escape(out.trim())
+                );
+            } else {
+                println!("{}", out.trim());
+            }
+            Some(0)
+        }
+        "outline" => {
+            for (r, kind, label, _) in &items {
+                if kind == "heading" {
+                    println!("{r} heading \"{label}\"");
+                }
+            }
+            Some(0)
+        }
+        "links" | "images" => {
+            let want = if verb == "links" { "link" } else { "image" };
+            let kept: Vec<_> = items.iter().filter(|(_, k, _, _)| k == want).collect();
+            if opts.json {
+                let parts: Vec<String> = kept
+                    .iter()
+                    .map(|(r, k, l, h)| {
+                        format!(
+                            "{{\"ref\":{},\"kind\":{},\"label\":{},\"href\":{}}}",
+                            json::escape(r),
+                            json::escape(k),
+                            json::escape(l),
+                            json::escape(h)
+                        )
+                    })
+                    .collect();
+                println!("{{\"ok\":true,\"mode\":\"gui\",\"items\":[{}]}}", parts.join(","));
+            } else {
+                for (r, k, l, h) in kept {
+                    println!("{r} {k} \"{l}\" {h}");
+                }
+            }
+            Some(0)
+        }
+        "meta" => {
+            if opts.json {
+                println!(
+                    "{{\"ok\":true,\"mode\":\"gui\",\"meta\":{{\"title\":{},\"url\":{}}}}}",
+                    json::escape(&title),
+                    json::escape(&url)
+                );
+            } else {
+                println!("title: {title}");
+                println!("url: {url}");
+            }
+            Some(0)
+        }
+        "find" => {
+            let needle = arg.to_lowercase();
+            let hits: Vec<&String> = text_lines
+                .iter()
+                .filter(|l| l.to_lowercase().contains(&needle))
+                .collect();
+            if hits.is_empty() {
+                println!("no match for \"{arg}\"");
+            } else {
+                for h in hits {
+                    println!("{h}");
+                }
+            }
+            Some(0)
+        }
+        "get" => {
+            let field = rest.first().map(String::as_str).unwrap_or("");
+            if field == "count" {
+                let kind = rest.get(1).map(String::as_str).unwrap_or("");
+                let n = items.iter().filter(|(_, k, _, _)| k == kind).count();
+                println!("{n}");
+                return Some(0);
+            }
+            let want_ref = rest.last().map(String::as_str).unwrap_or("");
+            match items.iter().find(|(r, _, _, _)| r == want_ref) {
+                Some((_, _, label, href)) => {
+                    println!("{}", if field == "href" { href } else { label });
+                    Some(0)
+                }
+                None => {
+                    eprintln!("cariin-cli: unknown ref {want_ref}");
+                    Some(1)
+                }
+            }
+        }
+        "stats" => {
+            let words: usize = text_lines.iter().map(|l| l.split_whitespace().count()).sum();
+            let links = items.iter().filter(|(_, k, _, _)| k == "link").count();
+            let images = items.iter().filter(|(_, k, _, _)| k == "image").count();
+            println!(
+                "{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"words\":{},\"links\":{},\"images\":{},\"items\":{}}}",
+                json::escape(&url),
+                words,
+                links,
+                images,
+                items.len()
+            );
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+
 fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
     let gui_verbs = ["ping", "open", "snapshot", "page", "click", "tabs"];
     let filtered_snapshot = matches!(verb, "snapshot" | "page")
@@ -2197,13 +2449,50 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
             }
         }
     }
+    if !opts.headless && !filtered_snapshot && !network_opts {
+        let read_verbs = [
+            "text", "links", "images", "meta", "find", "get", "stats", "outline",
+        ];
+        let read_no_url = matches!(verb, "read" | "markdown" | "readable")
+            && rest.iter().all(|a| a.starts_with('-'));
+        if read_verbs.contains(&verb) || read_no_url {
+            if let Some(code) = gui_read(opts, verb, rest) {
+                return code;
+            }
+        }
+    }
     if !opts.headless && !filtered_snapshot && !network_opts && gui_verbs.contains(&verb) {
         let cmd = if rest.is_empty() {
             verb.to_string()
         } else {
             format!("{verb} {}", rest.join(" "))
         };
+        let prev_url = gui_active_tab().map(|(u, _)| u).unwrap_or_default();
         if let Some(resp) = gui_command(&cmd) {
+            let ok = json::parse(&resp)
+                .and_then(|v| v.as_obj().and_then(|o| o.get("ok").cloned()))
+                .map(|v| matches!(v, JsonVal::Bool(true)))
+                .unwrap_or(false);
+            if ok && (verb == "open" || verb == "click") {
+                let target = if verb == "open" {
+                    normalize_url(&rest.join(" "))
+                } else {
+                    String::new()
+                };
+                if let Some((url, title)) = gui_wait_settled(&prev_url, &target) {
+                    if opts.json {
+                        println!(
+                            "{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"title\":{}}}",
+                            json::escape(&url),
+                            json::escape(&title)
+                        );
+                        return 0;
+                    }
+                    println!("{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"title\":{}}}",
+                        json::escape(&url), json::escape(&title));
+                    return 0;
+                }
+            }
             return print_gui_response(verb, &resp, opts);
         }
     }
@@ -2591,10 +2880,14 @@ fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
         },
         "links" => match load_session() {
             Some(s) => {
-                let links: Vec<Item> =
-                    s.items.iter().filter(|i| i.kind == "link").cloned().collect();
                 if opts.json {
-                    println!("{{\"ok\":true,\"items\":{}}}", items_json(&links));
+                    let links: Vec<(usize, &Item)> = s
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, i)| i.kind == "link")
+                        .collect();
+                    println!("{{\"ok\":true,\"items\":{}}}", items_json_indexed(&links));
                 } else {
                     for (idx, it) in s.items.iter().enumerate() {
                         if it.kind == "link" {
@@ -2652,37 +2945,35 @@ fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
             }
             None => no_page(),
         },
-        "images" => match (load_session(), load_html()) {
-            (Some(s), Some(html)) => {
-                let mut imgs: Vec<(String, String)> = Vec::new();
-                for tag in scan_tags(&html) {
-                    if tag.name == "img" && !tag.closing {
-                        let src = resolve_url(&s.url, &attr(&tag.full, "src"));
-                        if !src.is_empty() {
-                            imgs.push((src, attr(&tag.full, "alt")));
-                        }
-                    }
-                }
+        "images" => match load_session() {
+            Some(s) => {
+                let imgs: Vec<(usize, &Item)> = s
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| i.kind == "image")
+                    .collect();
                 if opts.json {
                     let parts: Vec<String> = imgs
                         .iter()
-                        .map(|(src, alt)| {
+                        .map(|(i, it)| {
                             format!(
-                                "{{\"src\":{},\"alt\":{}}}",
-                                json::escape(src),
-                                json::escape(alt)
+                                "{{\"ref\":\"@p{}\",\"src\":{},\"alt\":{}}}",
+                                i + 1,
+                                json::escape(&it.href),
+                                json::escape(&it.label)
                             )
                         })
                         .collect();
                     println!("{{\"ok\":true,\"images\":[{}]}}", parts.join(","));
                 } else {
-                    for (src, alt) in &imgs {
-                        println!("image \"{alt}\" {src}");
+                    for (i, it) in &imgs {
+                        println!("@p{} image \"{}\" {}", i + 1, it.label, it.href);
                     }
                 }
                 0
             }
-            _ => no_page(),
+            None => no_page(),
         },
         "meta" => match (load_session(), load_html()) {
             (Some(s), Some(html)) => {
