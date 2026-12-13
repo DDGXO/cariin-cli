@@ -43,6 +43,7 @@ struct Opts {
     retry: u32,
     allowed_domains: Vec<String>,
     max_output: usize,
+    compact: bool,
 }
 
 fn gui_data_dir() -> PathBuf {
@@ -77,10 +78,12 @@ Global flags (before the command):\n  \
 --proxy <url>         HTTP or SOCKS proxy URL\n  \
 --retry <n>           retry transient fetch failures n times\n  \
 --allowed-domains a,b only navigate to these domains (subdomains ok)\n  \
---max-output <chars>  truncate stdout to at most this many chars\n\n\
+--max-output <chars>  truncate stdout to at most this many chars\n  \
+--compact             dedupe lines, drop short nav boilerplate,\n                        collapse whitespace (read/page/text)\n\n\
 Browse:\n  \
 ping                  check GUI or headless mode\n  \
 open <url|query>      open a page, print items with refs\n  \
+open --agent <url>    open in agent mode in the GUI window\n                        (headless: normal open)\n  \
 page | snapshot [-i] [-c]  items of the current page\n                        -i/--interactive: links, buttons, inputs only\n                        -c/--compact: drop short structural text\n  \
 click <ref>           follow a link ref like @p3\n  \
 back | forward        move through session history\n  \
@@ -90,7 +93,7 @@ tabs                  list tabs (GUI) or current page (headless)\n  \
 kill | stop | close   end the headless session and clear its state\n\n\
 Read:\n  \
 text                  readable text of the current page\n  \
-read [url] [--outline]  agent-friendly read: markdown when the site\n                        offers it (Accept, .md, llms.txt), else text\n  \
+read [url|file] [--outline] [--compact]\n                        agent-friendly read: markdown when the site\n                        offers it (Accept, .md, llms.txt), else text;\n                        PDF urls and local PDF files are extracted\n                        with pdftotext when present, else a fallback\n  \
 markdown [url]        current page (or url) as markdown\n  \
 readable [url]        main article text, boilerplate stripped\n  \
 outline [url]         heading outline\n  \
@@ -106,7 +109,8 @@ sitemap <domain|url>  list URLs from sitemap.xml\n  \
 stats                 word, link, image counts and page size\n  \
 headers <url>         response status and headers\n  \
 timing <url>          DNS/connect/TLS/TTFB/total timing breakdown\n  \
-search <query>        web search, results as clickable refs\n\n\
+search <query>        web search, results as clickable refs\n  \
+monitor <url|file> [--interval S] [--count N] [--timeout S]\n                        fetch periodically (default every 10s, 6\n                        checks), print one JSON line per check with\n                        changed true/false and a diff sample; exits\n                        0 on change or when the count is exhausted\n\n\
 Act:\n  \
 eval <js>             run JavaScript in the GUI page, print JSON result\n  \
 screenshot [path]     save a PNG of the GUI page (default screenshot.png)\n  \
@@ -115,7 +119,12 @@ fill <ref> <text>     fill a form input ref\n  \
 submit [ref]          submit the filled form (GET or POST)\n  \
 save <file>           save page HTML\n  \
 save-text <file>      save readable text\n  \
-download <ref|url> [file]\n  \
+record [--seconds N] [--interval S] [--out file.mp4|file.gif]\n                        capture GUI screenshots at an interval and\n                        combine them with ffmpeg when present;\n                        without ffmpeg the frame folder is left and\n                        the JSON output says so. Needs the GUI.\n  \
+download <ref|url> [file]\n                        prints size and sha256; scans with clamscan\n                        when present, else says the scan was skipped\n  \
+vault set <name> <username>\n                        store a password (from env\n                        CARIIN_VAULT_PASSWORD or stdin) encrypted in\n                        ~/.dgxo/cariin/vault.json, keyed by the local\n                        vault.key file (obfuscation-grade, see skills)\n  \
+vault list            names and usernames only, never passwords\n  \
+vault fill <name>     fill username/password on the active GUI page,\n                        or the headless session form fields\n  \
+vault remove <name>   delete a vault entry\n  \
 cookies list|clear    persistent cookie jar\n  \
 bookmark add|list|open [n]\n  \
 state save <file>     save session, page, and cookies to a file\n  \
@@ -144,6 +153,13 @@ fn gui_command(cmd: &str) -> Option<String> {
     reader.read_line(&mut resp).ok()?;
     let resp = resp.trim().to_string();
     if resp.is_empty() { None } else { Some(resp) }
+}
+
+fn gui_resp_ok(resp: &str) -> bool {
+    json::parse(resp)
+        .and_then(|v| v.as_obj().and_then(|o| o.get("ok").cloned()))
+        .map(|v| matches!(v, JsonVal::Bool(true)))
+        .unwrap_or(false)
 }
 
 fn print_gui_response(verb: &str, resp: &str, opts: &Opts) -> i32 {
@@ -813,12 +829,16 @@ fn print_items_filtered(items: &[Item], opts: &Opts, interactive: bool, compact:
             if interactive {
                 return matches!(it.kind.as_str(), "link" | "button" | "input");
             }
-            if compact && it.kind == "text" {
-                let words = it.label.split_whitespace().count();
-                if words < 4 {
+            if compact {
+                if it.kind == "text" && it.label.split_whitespace().count() < 4 {
                     return false;
                 }
-                let key = it.label.to_lowercase();
+                let key = format!(
+                    "{}|{}|{}",
+                    it.kind,
+                    it.label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(),
+                    it.href
+                );
                 if seen.contains(&key) {
                     return false;
                 }
@@ -1002,7 +1022,11 @@ fn navigate_impl(
                     json::escape(&final_url),
                     json::escape(&title)
                 );
-                print_items(&session.items, opts);
+                if opts.compact {
+                    print_items_filtered(&session.items, opts, false, true);
+                } else {
+                    print_items(&session.items, opts);
+                }
             }
             0
         }
@@ -1359,6 +1383,13 @@ fn ensure_page(opts: &Opts, args: &[String]) -> Result<(Session, String), i32> {
 }
 
 fn print_text_result(opts: &Opts, key: &str, text: &str, source: &str) {
+    let compacted;
+    let text = if opts.compact {
+        compacted = compact_text(text);
+        &compacted
+    } else {
+        text
+    };
     if opts.json {
         println!(
             "{{\"ok\":true,\"source\":{},\"{}\":{}}}",
@@ -1374,6 +1405,38 @@ fn print_text_result(opts: &Opts, key: &str, text: &str, source: &str) {
 fn cmd_read(opts: &Opts, args: &[String]) -> i32 {
     let outline = args.iter().any(|a| a == "--outline");
     let url_arg = args.iter().find(|a| !a.starts_with('-')).cloned();
+    if let Some(raw) = &url_arg {
+        let local = if let Some(path) = raw.strip_prefix("file://") {
+            Some(PathBuf::from(path))
+        } else if !raw.starts_with("http://") && !raw.starts_with("https://") {
+            let path = PathBuf::from(raw);
+            if path.exists() || is_pdf_target(raw) {
+                Some(path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(path) = local {
+            if !path.exists() {
+                eprintln!("cariin-cli: file not found: {}", path.display());
+                return 1;
+            }
+            let head = std::fs::read(&path).unwrap_or_default();
+            if head.starts_with(b"%PDF-") || is_pdf_target(raw) {
+                return read_pdf_file(opts, &path);
+            }
+            let raw_text = String::from_utf8_lossy(&head).to_string();
+            let text = if looks_like_html(&raw_text) {
+                readable_text(&raw_text)
+            } else {
+                raw_text.trim().to_string()
+            };
+            print_text_result(opts, "text", &text, "local-file");
+            return 0;
+        }
+    }
     let target = match &url_arg {
         Some(url) => normalize_url(url),
         None => match load_session() {
@@ -1384,6 +1447,9 @@ fn cmd_read(opts: &Opts, args: &[String]) -> i32 {
     if let Err(e) = check_allowed(opts, &target) {
         eprintln!("cariin-cli: {e}");
         return 1;
+    }
+    if is_pdf_target(&target) {
+        return read_pdf_url(opts, &target);
     }
     if !outline {
         let mut candidates: Vec<(String, Option<&str>, &str)> =
@@ -1417,6 +1483,12 @@ fn cmd_read(opts: &Opts, args: &[String]) -> i32 {
         }
         for (url, accept, source) in candidates {
             if let Ok(fetched) = fetch_full(opts, &url, accept) {
+                if fetched.status == 200
+                    && (fetched.content_type.to_lowercase().contains("application/pdf")
+                        || fetched.body.starts_with("%PDF-"))
+                {
+                    return read_pdf_url(opts, &url);
+                }
                 let is_markdown = fetched.content_type.contains("markdown")
                     || source != "accept-markdown";
                 if fetched.status == 200
@@ -1923,13 +1995,24 @@ fn cmd_skills(opts: &Opts, args: &[String]) -> i32 {
             }
             let body = format!(
                 "cariin-cli {VERSION} core skill\n\n\
-Browse headless (no JS engine): open <url|query>, page|snapshot [-i] [-c],\n\
+Browse headless (no JS engine): open <url|query>, open --agent <url>\n\
+(agent mode in the GUI window, normal open headless), page|snapshot [-i] [-c],\n\
 click @pN, back, forward, reload, history, tabs, kill.\n\
 Refs like @p3 come from open/page/snapshot output and stay stable for the\n\
 current page; -i shows only links, buttons, and inputs, -c drops short\n\
 structural text. Refs keep their original numbers when filtered.\n\n\
-Read: text, read [url] (markdown from the site when offered, else readable\n\
-text), markdown [url], readable [url], outline [url], links, images, meta,\n\
+Read: text, read [url|file] (markdown from the site when offered, else\n\
+readable text; PDF urls and local PDF files are extracted with pdftotext\n\
+when present, else a fallback that may miss layout, columns, scanned\n\
+pages, and some encoded fonts, and says so), markdown [url],\n\
+readable [url], outline [url], links, images, meta,\n\
+--compact (global, or after read/page/text) dedupes repeated lines and\n\
+items, drops short navigation boilerplate, and collapses whitespace.\n\
+monitor <url|file> [--interval S] [--count N] [--timeout S] fetches\n\
+periodically (default 10s, 6 checks incl. the baseline), prints one JSON\n\
+line per check with changed true/false, the sha256 of the normalized\n\
+text, and added/removed line samples; it exits 0 on change or when the\n\
+count is exhausted.\n\
 find <words>, table [--csv|--json], feed [url], sitemap <domain>,\n\
 get text|value|count @pN, get attr <name> @pN, stats, headers <url>,\n\
 timing <url>, search <query>.\n\n\
@@ -1940,7 +2023,23 @@ in the GUI, saves PNG frames to look at one by one, and writes the\n\
 caption transcript to transcript.txt in the out folder.\n\
 mode has no JavaScript engine and no rendered page, so both fail with\n\
 an explicit error there.\n\
-download <ref|url> [file], cookies list|clear, bookmark add|list|open [n],\n\
+record [--seconds N] [--interval S] [--out file.mp4|file.gif] captures\n\
+GUI screenshots at an interval and combines them with ffmpeg when\n\
+present; without ffmpeg it leaves the frame folder and says so in its\n\
+JSON output. record needs the GUI and errors explicitly headless.\n\
+download <ref|url> [file] prints size and sha256 and scans the file with\n\
+clamscan when present; when clamav is not installed it says the scan\n\
+was skipped instead of claiming the file is clean.\n\
+vault set <name> <username> reads the password from env\n\
+CARIIN_VAULT_PASSWORD or stdin (no echo on a tty) and stores it in\n\
+~/.dgxo/cariin/vault.json, encrypted with a SHA-256 keystream keyed by\n\
+the machine-local ~/.dgxo/cariin/vault.key file (mode 0600, random\n\
+nonce per entry). That is local obfuscation-grade encryption tied to\n\
+the key file: anyone who can read both files can decrypt. vault list\n\
+shows names and usernames only. vault fill <name> fills the username\n\
+and password fields on the active GUI page, or the headless session\n\
+form fields when there is no GUI. Passwords are never printed.\n\
+cookies list|clear, bookmark add|list|open [n],\n\
 state save <file>, state load <file>.\n\n\
 Agent: batch \"open <url>\" \"snapshot -i\" runs in order and stops on the\n\
 first error. assert text|url|title <part> exits 1 on mismatch.\n\
@@ -1949,7 +2048,7 @@ doctor diagnoses the install. skills get core prints this text.\n\n\
 Global flags go before the command: --headless, --json, --ua <agent>,\n\
 --session <name> (isolated state and cookies), --header 'Name: value'\n\
 (repeatable), --proxy <url>, --retry <n>, --allowed-domains a,b,\n\
---max-output <chars>.\n\n\
+--max-output <chars>, --compact.\n\n\
 Limits: pages that need JavaScript to render content will be sparse;\n\
 click only follows links, fill/submit only handle plain HTML forms."
             );
@@ -2173,6 +2272,22 @@ fn gui_active_tab() -> Option<(String, String)> {
     None
 }
 
+fn gui_agent_tab() -> Option<(String, String)> {
+    let resp = gui_command("tabs")?;
+    let val = json::parse(&resp)?;
+    let tabs = val.as_obj()?.get("tabs")?.as_arr()?;
+    for t in tabs {
+        let o = t.as_obj()?;
+        if matches!(o.get("agent"), Some(JsonVal::Bool(true))) {
+            return Some((
+                o.get("url").and_then(JsonVal::as_str).unwrap_or("").into(),
+                o.get("title").and_then(JsonVal::as_str).unwrap_or("").into(),
+            ));
+        }
+    }
+    None
+}
+
 fn gui_page_items() -> Option<Vec<(String, String, String, String)>> {
     let resp = gui_command("page")?;
     let val = json::parse(&resp)?;
@@ -2200,12 +2315,13 @@ fn gui_page_items() -> Option<Vec<(String, String, String, String)>> {
 // Wait until the GUI page has actually loaded: active URL/title known,
 // page items readable, and the same URL+item count seen on consecutive
 // polls. Returns the settled (url, title).
-fn gui_wait_settled(prev_url: &str, target: &str) -> Option<(String, String)> {
+fn gui_wait_settled_agent(prev_url: &str, target: &str, agent: bool) -> Option<(String, String)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut last: Option<(String, usize)> = None;
     let mut stable = 0u32;
     loop {
-        if let Some((url, title)) = gui_active_tab() {
+        let tab_now = if agent { gui_agent_tab() } else { gui_active_tab() };
+        if let Some((url, title)) = tab_now {
             let on_target = target.is_empty()
                 || url == target
                 || url.starts_with(target)
@@ -2226,10 +2342,14 @@ fn gui_wait_settled(prev_url: &str, target: &str) -> Option<(String, String)> {
             }
         }
         if std::time::Instant::now() >= deadline {
-            return gui_active_tab();
+            return if agent { gui_agent_tab() } else { gui_active_tab() };
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+}
+
+fn gui_wait_settled(prev_url: &str, target: &str) -> Option<(String, String)> {
+    gui_wait_settled_agent(prev_url, target, false)
 }
 
 fn gui_items_signature(items: &[(String, String, String, String)]) -> String {
@@ -2366,7 +2486,7 @@ fn gui_read(opts: &Opts, verb: &str, rest: &[String]) -> Option<i32> {
         .collect();
     match verb {
         "text" | "read" | "readable" => {
-            let text = text_lines.join("\n");
+            let text = maybe_compact(opts, &text_lines.join("\n"));
             if opts.json {
                 println!(
                     "{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"title\":{},\"text\":{}}}",
@@ -2390,14 +2510,15 @@ fn gui_read(opts: &Opts, verb: &str, rest: &[String]) -> Option<i32> {
                     _ => {}
                 }
             }
+            let out = maybe_compact(opts, out.trim());
             if opts.json {
                 println!(
                     "{{\"ok\":true,\"mode\":\"gui\",\"url\":{},\"markdown\":{}}}",
                     json::escape(&url),
-                    json::escape(out.trim())
+                    json::escape(&out)
                 );
             } else {
-                println!("{}", out.trim());
+                println!("{out}");
             }
             Some(0)
         }
@@ -2827,7 +2948,7 @@ fn cmd_watch(opts: &Opts, args: &[String]) -> i32 {
         let mut ok = false;
         for attempt in 0..2 {
             let resp = gui_command(&format!("screenshot {}", path.display()));
-            ok = resp.as_deref().map(|r| r.contains("\"ok\":true")).unwrap_or(false) && path.exists();
+            ok = resp.as_deref().map(|r| gui_resp_ok(r)).unwrap_or(false) && path.exists();
             if ok { break; }
             if attempt == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(600));
@@ -2930,9 +3051,1300 @@ fn cmd_watch(opts: &Opts, args: &[String]) -> i32 {
     0
 }
 
+
+// ---------------------------------------------------------------------
+// SHA-256 (pure Rust, no dependencies), compact output, record, PDF
+// reading, credential vault, and page monitoring.
+// ---------------------------------------------------------------------
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    sha256(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_encode(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    // Fallback only if /dev/urandom is unavailable: mix time and pid.
+    let seed = format!(
+        "{}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        std::process::id()
+    );
+    let mut out = Vec::new();
+    let mut counter = 0u64;
+    while out.len() < n {
+        out.extend_from_slice(&sha256(format!("{seed}-{counter}").as_bytes()));
+        counter += 1;
+    }
+    out.truncate(n);
+    out
+}
+
+// Compact text: collapse whitespace, drop repeated lines, and drop
+// short boilerplate navigation lines. Markdown headings are kept.
+fn compact_text(text: &str) -> String {
+    const BOILERPLATE: &[&str] = &[
+        "home", "menu", "login", "log in", "sign in", "sign up", "register", "search",
+        "next", "previous", "prev", "back", "skip to content", "skip to main content",
+        "privacy", "privacy policy", "terms", "terms of service", "cookies", "cookie policy",
+        "subscribe", "share", "follow us", "contact", "about", "about us", "sitemap",
+        "all rights reserved", "read more", "learn more", "click here", "advertisement",
+        "close", "open menu", "toggle navigation", "main menu", "navigation",
+    ];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_lowercase();
+        let bare = lower.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ');
+        if BOILERPLATE.contains(&bare) {
+            continue;
+        }
+        let words = line.split_whitespace().count();
+        let heading = line.starts_with('#');
+        if !heading
+            && words <= 3
+            && line.chars().count() <= 32
+            && !line.ends_with(['.', '!', '?', ':', ';'])
+        {
+            continue;
+        }
+        if !seen.insert(lower) {
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+fn maybe_compact(opts: &Opts, text: &str) -> String {
+    if opts.compact {
+        compact_text(text)
+    } else {
+        text.to_string()
+    }
+}
+
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(v) = args[i].strip_prefix(&format!("{name}=")) {
+            return Some(v.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if value_flags.contains(&a.as_str()) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") && a.contains('=') {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            i += 1;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    out
+}
+
+// Record the GUI page: periodic screenshots combined into mp4 or gif
+// with ffmpeg when present. Without ffmpeg the frame folder is left
+// in place and the JSON output says so plainly.
+fn cmd_record(opts: &Opts, args: &[String]) -> i32 {
+    let seconds: f64 = flag_value(args, "--seconds")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(5.0)
+        .clamp(0.1, 600.0);
+    let interval: f64 = flag_value(args, "--interval")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0)
+        .clamp(0.1, 60.0);
+    let out_raw = flag_value(args, "--out").unwrap_or_else(|| "recording.mp4".into());
+    let mut out_path = PathBuf::from(&out_raw);
+    if !out_path.is_absolute() {
+        out_path = std::env::current_dir().unwrap_or_default().join(&out_path);
+    }
+    let ext = out_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext != "mp4" && ext != "gif" {
+        out_path.set_extension("mp4");
+    }
+    let format = out_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| "mp4".into());
+    if opts.headless {
+        let msg = "record needs the GUI window to capture frames; headless mode has no rendered page. Start cariin-linux and run without --headless";
+        println!(
+            "{{\"ok\":false,\"error\":{}}}",
+            json::escape(msg)
+        );
+        eprintln!("cariin-cli: {msg}");
+        return 1;
+    }
+    if gui_command("ping").is_none() {
+        let msg = "record needs the GUI window, but Cariin is not running; start cariin-linux first";
+        println!("{{\"ok\":false,\"error\":{}}}", json::escape(msg));
+        eprintln!("cariin-cli: {msg}");
+        return 1;
+    }
+    let stem = out_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "recording".into());
+    let frames_dir = out_path.with_file_name(format!("{stem}-frames"));
+    if std::fs::create_dir_all(&frames_dir).is_err() {
+        eprintln!(
+            "cariin-cli: cannot create {}",
+            frames_dir.display()
+        );
+        return 1;
+    }
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let frame_count = ((seconds / interval).ceil() as usize + 1).clamp(1, 600);
+    let mut frames: Vec<String> = Vec::new();
+    for n in 1..=frame_count {
+        if gui_command("ping").is_none() {
+            eprintln!(
+                "cariin-cli: GUI process died during record after {} frame(s)",
+                frames.len()
+            );
+            return 1;
+        }
+        let path = frames_dir.join(format!("frame-{n:04}.png"));
+        let mut ok = false;
+        for attempt in 0..2 {
+            let resp = gui_command(&format!("screenshot {}", path.display()));
+            ok = resp
+                .as_deref()
+                .map(|r| gui_resp_ok(r))
+                .unwrap_or(false)
+                && path.exists();
+            if ok {
+                break;
+            }
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }
+        if ok {
+            frames.push(path.display().to_string());
+        } else {
+            eprintln!("cariin-cli: screenshot failed for frame {n}");
+        }
+        if n < frame_count {
+            std::thread::sleep(std::time::Duration::from_secs_f64(interval));
+        }
+    }
+    if frames.is_empty() {
+        let msg = "record captured no frames; the GUI page could not be snapshotted";
+        println!("{{\"ok\":false,\"error\":{}}}", json::escape(msg));
+        eprintln!("cariin-cli: {msg}");
+        return 1;
+    }
+    let frames_json: Vec<String> = frames.iter().map(|f| json::escape(f)).collect();
+    if !which("ffmpeg") {
+        println!(
+            "{{\"ok\":true,\"mode\":\"gui\",\"video\":null,\"format\":{},\"frames_dir\":{},\"frames\":[{}],\"frame_count\":{},\"seconds\":{},\"interval\":{},\"note\":{}}}",
+            json::escape(&format),
+            json::escape(&frames_dir.display().to_string()),
+            frames_json.join(","),
+            frames.len(),
+            seconds,
+            interval,
+            json::escape("ffmpeg not installed, no video created; frames left in the frames folder")
+        );
+        return 0;
+    }
+    let pattern = frames_dir.join("frame-%04d.png");
+    let framerate = format!("{:.4}", 1.0 / interval);
+    let mut built = false;
+    if format == "gif" {
+        built = Command::new("ffmpeg")
+            .args(["-y", "-framerate", &framerate, "-i"])
+            .arg(&pattern)
+            .arg(&out_path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            && out_path.exists();
+    } else {
+        for codec in ["libx264", "mpeg4"] {
+            built = Command::new("ffmpeg")
+                .args(["-y", "-framerate", &framerate, "-i"])
+                .arg(&pattern)
+                .args(["-c:v", codec, "-pix_fmt", "yuv420p", "-r", "30"])
+                .arg(&out_path)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+                && out_path.exists();
+            if built {
+                break;
+            }
+        }
+    }
+    if built {
+        let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "{{\"ok\":true,\"mode\":\"gui\",\"video\":{},\"format\":{},\"bytes\":{},\"frames_dir\":{},\"frames\":[{}],\"frame_count\":{},\"seconds\":{},\"interval\":{},\"note\":{}}}",
+            json::escape(&out_path.display().to_string()),
+            json::escape(&format),
+            bytes,
+            json::escape(&frames_dir.display().to_string()),
+            frames_json.join(","),
+            frames.len(),
+            seconds,
+            interval,
+            json::escape("video built with ffmpeg; source frames kept in the frames folder")
+        );
+        0
+    } else {
+        println!(
+            "{{\"ok\":true,\"mode\":\"gui\",\"video\":null,\"format\":{},\"frames_dir\":{},\"frames\":[{}],\"frame_count\":{},\"seconds\":{},\"interval\":{},\"note\":{}}}",
+            json::escape(&format),
+            json::escape(&frames_dir.display().to_string()),
+            frames_json.join(","),
+            frames.len(),
+            seconds,
+            interval,
+            json::escape("ffmpeg failed to build the video; frames left in the frames folder")
+        );
+        0
+    }
+}
+
+// PDF reading. pdftotext when present; otherwise a fallback that
+// inflates FlateDecode streams with python3 zlib when available and
+// pulls text-showing strings out of the content streams. The
+// fallback misses layout, columns, scanned pages, and some encoded
+// fonts, and the output says so.
+const PDF_FALLBACK_NOTE: &str = "pdftotext not installed; fallback extraction used, which may miss layout, columns, scanned or image text, and some encoded fonts";
+
+fn pdf_fallback_python(path: &std::path::Path) -> Option<String> {
+    if !which("python3") {
+        return None;
+    }
+    let script = r#"
+import re, sys, zlib
+data = open(sys.argv[1], 'rb').read()
+chunks = []
+for m in re.finditer(rb'stream\r?\n(.*?)\r?\nendstream', data, re.S):
+    raw = m.group(1)
+    try:
+        chunks.append(zlib.decompress(raw))
+    except Exception:
+        chunks.append(raw)
+if not chunks:
+    chunks = [data]
+def unescape(s):
+    out = bytearray(); i = 0
+    while i < len(s):
+        c = s[i]
+        if c == 92 and i + 1 < len(s):
+            n = s[i+1]
+            if n in b'nrtbf':
+                out.append({110:10,114:13,116:9,98:8,102:12}[n]); i += 2
+            elif 48 <= n <= 55:
+                j = i + 1; oct_digits = b''
+                while j < len(s) and j < i + 4 and 48 <= s[j] <= 55:
+                    oct_digits += bytes([s[j]]); j += 1
+                out.append(int(oct_digits, 8) & 255); i = j
+            elif n in (10, 13):
+                i += 2
+                if n == 13 and i < len(s) and s[i] == 10: i += 1
+            else:
+                out.append(n); i += 2
+        else:
+            out.append(c); i += 1
+    return bytes(out)
+def decode_text(b):
+    if b.startswith(b'\xfe\xff'):
+        return b[2:].decode('utf-16-be', 'replace')
+    return b.decode('latin-1', 'replace')
+lines = []
+for chunk in chunks:
+    if b'Tj' not in chunk and b'TJ' not in chunk:
+        continue
+    cur = []
+    token_re = re.compile(rb'\((?:\\.|[^\\()])*\)|<([0-9A-Fa-f\s]+)>|\b(Tj|TJ|Td|TD|T\*)\b|(\')|(")')
+    pending = []
+    for m in token_re.finditer(chunk):
+        tok = m.group(0)
+        if tok.startswith(b'('):
+            pending.append(decode_text(unescape(tok[1:-1])))
+        elif tok.startswith(b'<'):
+            hexs = re.sub(rb'\s', b'', m.group(1) or b'')
+            if len(hexs) % 2: hexs += b'0'
+            try: pending.append(decode_text(bytes.fromhex(hexs.decode())))
+            except Exception: pass
+        elif m.group(2) in (b'Tj', b'TJ') or m.group(3) or m.group(4):
+            if pending:
+                cur.append(''.join(pending)); pending = []
+        elif m.group(2) in (b'Td', b'TD', b'T*'):
+            if cur:
+                lines.append(' '.join(cur)); cur = []
+    if pending:
+        cur.append(''.join(pending))
+    if cur:
+        lines.append(' '.join(cur))
+print('\n'.join(l.strip() for l in lines if l.strip()))
+"#;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn pdf_fallback_raw(path: &std::path::Path) -> String {
+    let data = std::fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&data).to_string();
+    let bytes = text.as_bytes();
+    let mut lines: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let mut value = String::new();
+        let mut depth = 1i32;
+        i += 1;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    let esc = bytes[i + 1];
+                    value.push(match esc {
+                        b'n' | b'r' => '\n',
+                        b't' => '\t',
+                        other => other as char,
+                    });
+                    i += 2;
+                }
+                b'(' => {
+                    depth += 1;
+                    value.push('(');
+                    i += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth > 0 {
+                        value.push(')');
+                    }
+                    i += 1;
+                }
+                c => {
+                    value.push(c as char);
+                    i += 1;
+                }
+            }
+        }
+        let tail: String = text[i..].chars().take(12).collect();
+        if tail.contains("Tj") || tail.contains("TJ") {
+            let clean = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !clean.is_empty() {
+                lines.push(clean);
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+// Returns (text, source, note). Source is pdf-pdftotext or
+// pdf-fallback; note is set for the fallback path.
+fn extract_pdf_text(path: &std::path::Path) -> (String, &'static str, Option<&'static str>) {
+    if which("pdftotext") {
+        if let Ok(out) = Command::new("pdftotext")
+            .args(["-layout"])
+            .arg(path)
+            .arg("-")
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !text.is_empty() {
+                    return (text, "pdf-pdftotext", None);
+                }
+            }
+        }
+    }
+    if let Some(text) = pdf_fallback_python(path) {
+        return (text, "pdf-fallback", Some(PDF_FALLBACK_NOTE));
+    }
+    let text = pdf_fallback_raw(path);
+    (text, "pdf-fallback", Some(PDF_FALLBACK_NOTE))
+}
+
+fn print_pdf_result(opts: &Opts, text: &str, source: &str, note: Option<&str>) {
+    let text = maybe_compact(opts, text.trim());
+    if let Some(note) = note {
+        eprintln!("cariin-cli: note: {note}");
+    }
+    if opts.json {
+        let note_json = note.map(json::escape).unwrap_or_else(|| "null".into());
+        println!(
+            "{{\"ok\":true,\"source\":{},\"note\":{},\"text\":{}}}",
+            json::escape(source),
+            note_json,
+            json::escape(&text)
+        );
+    } else {
+        println!("{text}");
+    }
+}
+
+fn read_pdf_file(opts: &Opts, path: &std::path::Path) -> i32 {
+    let (text, source, note) = extract_pdf_text(path);
+    if text.trim().is_empty() {
+        eprintln!(
+            "cariin-cli: no text could be extracted from {} (scanned or image-only PDF?)",
+            path.display()
+        );
+        if let Some(note) = note {
+            eprintln!("cariin-cli: note: {note}");
+        }
+        return 1;
+    }
+    print_pdf_result(opts, &text, source, note);
+    0
+}
+
+fn download_binary(opts: &Opts, url: &str, dest: &std::path::Path) -> Result<String, String> {
+    check_allowed(opts, url)?;
+    let mut cmd = curl_base(opts);
+    cmd.args(["-fL", "-o"]).arg(dest).args([
+        "-w",
+        "%{content_type}",
+        url,
+    ]);
+    let out = cmd.output().map_err(|e| format!("curl failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "fetch failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn read_pdf_url(opts: &Opts, url: &str) -> i32 {
+    let dir = cli_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let dest = dir.join("read-download.pdf");
+    match download_binary(opts, url, &dest) {
+        Ok(_) => {
+            let code = read_pdf_file(opts, &dest);
+            let _ = std::fs::remove_file(&dest);
+            code
+        }
+        Err(e) => {
+            eprintln!("cariin-cli: {e}");
+            1
+        }
+    }
+}
+
+fn is_pdf_target(raw: &str) -> bool {
+    let path = raw.split(['?', '#']).next().unwrap_or(raw);
+    path.to_lowercase().ends_with(".pdf")
+}
+
+// Credential vault. Passwords are encrypted with a SHA-256 keystream
+// keyed by a machine-local secret file (vault.key, mode 0600) and a
+// random nonce per entry. This is local obfuscation-grade encryption
+// tied to the key file: anyone who can read both vault.json and
+// vault.key can decrypt. Passwords are never printed.
+fn vault_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CARIIN_VAULT_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".dgxo/cariin")
+}
+
+fn vault_key() -> Result<Vec<u8>, String> {
+    let dir = vault_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join("vault.key");
+    if let Ok(existing) = std::fs::read(&path) {
+        if existing.len() >= 16 {
+            return Ok(existing);
+        }
+    }
+    let key = random_bytes(32);
+    std::fs::write(&path, &key).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
+struct VaultEntry {
+    name: String,
+    username: String,
+    nonce: String,
+    ciphertext: String,
+    mac: String,
+}
+
+fn vault_load() -> Vec<VaultEntry> {
+    let path = vault_dir().join("vault.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Some(val) = json::parse(&raw) else {
+        return Vec::new();
+    };
+    let Some(entries) = val
+        .as_obj()
+        .and_then(|o| o.get("entries"))
+        .and_then(JsonVal::as_arr)
+    else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|e| {
+            let o = e.as_obj()?;
+            let get = |k: &str| o.get(k).and_then(JsonVal::as_str).unwrap_or("").to_string();
+            Some(VaultEntry {
+                name: get("name"),
+                username: get("username"),
+                nonce: get("nonce"),
+                ciphertext: get("ciphertext"),
+                mac: get("mac"),
+            })
+        })
+        .filter(|e| !e.name.is_empty())
+        .collect()
+}
+
+fn vault_save(entries: &[VaultEntry]) -> Result<(), String> {
+    let dir = vault_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let parts: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"name\":{},\"username\":{},\"nonce\":{},\"ciphertext\":{},\"mac\":{}}}",
+                json::escape(&e.name),
+                json::escape(&e.username),
+                json::escape(&e.nonce),
+                json::escape(&e.ciphertext),
+                json::escape(&e.mac)
+            )
+        })
+        .collect();
+    let body = format!(
+        "{{\"version\":1,\"note\":{},\"entries\":[{}]}}\n",
+        json::escape(
+            "local obfuscation-grade encryption tied to vault.key; anyone with both files can decrypt"
+        ),
+        parts.join(",")
+    );
+    let path = dir.join("vault.json");
+    std::fs::write(&path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn vault_crypt(key: &[u8], nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter = 0u64;
+    while out.len() < data.len() {
+        let mut block_input = Vec::new();
+        block_input.extend_from_slice(key);
+        block_input.extend_from_slice(nonce);
+        block_input.extend_from_slice(&counter.to_be_bytes());
+        let block = sha256(&block_input);
+        for b in block {
+            if out.len() < data.len() {
+                out.push(data[out.len()] ^ b);
+            }
+        }
+        counter += 1;
+    }
+    out
+}
+
+fn vault_mac(key: &[u8], nonce: &[u8], plaintext: &[u8]) -> String {
+    let mut input = Vec::new();
+    input.extend_from_slice(b"cariin-vault-mac");
+    input.extend_from_slice(key);
+    input.extend_from_slice(nonce);
+    input.extend_from_slice(plaintext);
+    sha256_hex(&input)
+}
+
+fn read_password_input() -> Option<String> {
+    if let Ok(pw) = std::env::var("CARIIN_VAULT_PASSWORD") {
+        if !pw.is_empty() {
+            return Some(pw);
+        }
+    }
+    use std::io::IsTerminal;
+    let tty = std::io::stdin().is_terminal();
+    if tty {
+        eprint!("Password: ");
+        let _ = std::io::stderr().flush();
+        let _ = Command::new("stty").arg("-echo").status();
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().lock().read_line(&mut line);
+    if tty {
+        let _ = Command::new("stty").arg("echo").status();
+        eprintln!();
+    }
+    if read.is_err() {
+        return None;
+    }
+    let pw = line.trim_end_matches(['\r', '\n']).to_string();
+    if pw.is_empty() {
+        None
+    } else {
+        Some(pw)
+    }
+}
+
+fn cmd_vault(opts: &Opts, args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "set" => {
+            let (Some(name), Some(username)) = (args.get(1), args.get(2)) else {
+                eprintln!("cariin-cli: usage vault set <name> <username> (password from CARIIN_VAULT_PASSWORD or stdin)");
+                return 1;
+            };
+            let Some(password) = read_password_input() else {
+                eprintln!("cariin-cli: no password given (set CARIIN_VAULT_PASSWORD or pipe it on stdin)");
+                return 1;
+            };
+            let key = match vault_key() {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("cariin-cli: {e}");
+                    return 1;
+                }
+            };
+            let nonce = random_bytes(16);
+            let ciphertext = vault_crypt(&key, &nonce, password.as_bytes());
+            let entry = VaultEntry {
+                name: name.clone(),
+                username: username.clone(),
+                nonce: hex_encode(&nonce),
+                ciphertext: hex_encode(&ciphertext),
+                mac: vault_mac(&key, &nonce, password.as_bytes()),
+            };
+            let mut entries = vault_load();
+            entries.retain(|e| e.name != entry.name);
+            entries.push(entry);
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            match vault_save(&entries) {
+                Ok(()) => {
+                    if opts.json {
+                        println!(
+                            "{{\"ok\":true,\"vault\":{},\"username\":{},\"stored\":true}}",
+                            json::escape(name),
+                            json::escape(username)
+                        );
+                    } else {
+                        println!("stored vault entry {name} for {username}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("cariin-cli: {e}");
+                    1
+                }
+            }
+        }
+        "list" => {
+            let mut entries = vault_load();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            if opts.json {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{{\"name\":{},\"username\":{}}}",
+                            json::escape(&e.name),
+                            json::escape(&e.username)
+                        )
+                    })
+                    .collect();
+                println!("{{\"ok\":true,\"entries\":[{}]}}", parts.join(","));
+            } else if entries.is_empty() {
+                println!("vault is empty");
+            } else {
+                for e in &entries {
+                    println!("{} {}", e.name, e.username);
+                }
+            }
+            0
+        }
+        "remove" | "delete" => {
+            let Some(name) = args.get(1) else {
+                eprintln!("cariin-cli: usage vault remove <name>");
+                return 1;
+            };
+            let mut entries = vault_load();
+            let before = entries.len();
+            entries.retain(|e| &e.name != name);
+            if entries.len() == before {
+                eprintln!("cariin-cli: no vault entry named {name}");
+                return 1;
+            }
+            match vault_save(&entries) {
+                Ok(()) => {
+                    println!("{{\"ok\":true,\"removed\":{}}}", json::escape(name));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("cariin-cli: {e}");
+                    1
+                }
+            }
+        }
+        "fill" => {
+            let Some(name) = args.get(1) else {
+                eprintln!("cariin-cli: usage vault fill <name>");
+                return 1;
+            };
+            let entries = vault_load();
+            let Some(entry) = entries.iter().find(|e| &e.name == name) else {
+                eprintln!("cariin-cli: no vault entry named {name}");
+                return 1;
+            };
+            let key = match vault_key() {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("cariin-cli: {e}");
+                    return 1;
+                }
+            };
+            let (Some(nonce), Some(ciphertext)) =
+                (hex_decode(&entry.nonce), hex_decode(&entry.ciphertext))
+            else {
+                eprintln!("cariin-cli: vault entry {name} is corrupt");
+                return 1;
+            };
+            let plain = vault_crypt(&key, &nonce, &ciphertext);
+            if vault_mac(&key, &nonce, &plain) != entry.mac {
+                eprintln!(
+                    "cariin-cli: vault entry {name} failed its integrity check (wrong vault.key?)"
+                );
+                return 1;
+            }
+            let password = String::from_utf8_lossy(&plain).to_string();
+            let username = entry.username.clone();
+            if !opts.headless && gui_command("ping").is_some() {
+                let js = format!(
+                    "(()=>{{const u={},p={};const set=(el,v)=>{{if(!el)return false;const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;const d=Object.getOwnPropertyDescriptor(proto,'value');if(d&&d.set)d.set.call(el,v);else el.value=v;el.dispatchEvent(new Event('input',{{bubbles:true}}));el.dispatchEvent(new Event('change',{{bubbles:true}}));return true;}};const pass=document.querySelector('input[type=\"password\"]');let user=document.querySelector('input[autocomplete=\"username\"],input[autocomplete=\"email\"],input[type=\"email\"]');if(!user){{const inputs=[...document.querySelectorAll('input')].filter(el=>['text','email','tel',''].includes((el.type||'').toLowerCase()));user=inputs.find(el=>/user|email|login|account/i.test((el.name||'')+' '+(el.id||'')+' '+(el.placeholder||'')))||inputs[0]||null;}}return{{filled_user:set(user,u),filled_pass:set(pass,p)}};}})()",
+                    json::escape(&username),
+                    json::escape(&password)
+                );
+                match gui_eval(&js) {
+                    Some(val) => {
+                        let obj = val.as_obj();
+                        let filled_user = obj
+                            .and_then(|o| o.get("filled_user"))
+                            .map(|v| matches!(v, JsonVal::Bool(true)))
+                            .unwrap_or(false);
+                        let filled_pass = obj
+                            .and_then(|o| o.get("filled_pass"))
+                            .map(|v| matches!(v, JsonVal::Bool(true)))
+                            .unwrap_or(false);
+                        if filled_pass {
+                            println!(
+                                "{{\"ok\":true,\"mode\":\"gui\",\"vault\":{},\"filled_user\":{},\"filled_pass\":true}}",
+                                json::escape(name),
+                                filled_user
+                            );
+                            return 0;
+                        }
+                        eprintln!(
+                            "cariin-cli: no password field found on the active GUI page for vault entry {name}"
+                        );
+                        return 1;
+                    }
+                    None => {
+                        eprintln!(
+                            "cariin-cli: could not fill the active GUI page for vault entry {name}"
+                        );
+                        return 1;
+                    }
+                }
+            }
+            // Headless: fill the session form fields so submit can send
+            // them. The password goes into the session state file only,
+            // never to stdout or stderr.
+            let Some(mut session) = load_session() else {
+                eprintln!(
+                    "cariin-cli: vault fill needs the GUI window or a headless page with a login form; run open <url> first or start cariin-linux"
+                );
+                return 1;
+            };
+            let pass_idx = session
+                .items
+                .iter()
+                .position(|it| it.kind == "input" && it.input_type == "password");
+            let Some(pass_idx) = pass_idx else {
+                eprintln!(
+                    "cariin-cli: no password field on the current headless page for vault entry {name}"
+                );
+                return 1;
+            };
+            let user_idx = session.items.iter().position(|it| {
+                it.kind == "input"
+                    && it.input_type != "password"
+                    && (it.input_type == "email"
+                        || ["user", "email", "login", "account"]
+                            .iter()
+                            .any(|w| {
+                                it.name.to_lowercase().contains(w)
+                                    || it.label.to_lowercase().contains(w)
+                            }))
+            });
+            session.fills.retain(|(i, _)| *i != pass_idx && Some(*i) != user_idx);
+            if let Some(idx) = user_idx {
+                session.fills.push((idx, username.clone()));
+            }
+            session.fills.push((pass_idx, password));
+            save_session(&session);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    cli_data_dir().join("session.json"),
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            println!(
+                "{{\"ok\":true,\"mode\":\"headless\",\"vault\":{},\"filled_user\":{},\"filled_pass\":true,\"note\":\"session form fields filled; run submit to send\"}}",
+                json::escape(name),
+                user_idx.is_some()
+            );
+            0
+        }
+        _ => {
+            eprintln!("cariin-cli: usage vault set <name> <username> | vault list | vault fill <name> | vault remove <name>");
+            1
+        }
+    }
+}
+
+// Monitor a page or local file: fetch periodically, hash the
+// normalized text, and print one JSON line per check. Exits 0 when a
+// change is detected or the check count is exhausted.
+fn normalize_monitor_text(text: &str) -> String {
+    text.lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn fetch_monitor_text(opts: &Opts, target: &str) -> Result<String, String> {
+    let local_path = if let Some(p) = target.strip_prefix("file://") {
+        Some(PathBuf::from(p))
+    } else if !target.starts_with("http://") && !target.starts_with("https://") {
+        let p = PathBuf::from(target);
+        if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(path) = local_path {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = if looks_like_html(&raw) {
+            readable_text(&raw)
+        } else {
+            raw
+        };
+        return Ok(normalize_monitor_text(&text));
+    }
+    let url = normalize_url(target);
+    let fetched = fetch_full(opts, &url, None)?;
+    if fetched.status >= 400 {
+        return Err(format!("fetch failed with HTTP {}", fetched.status));
+    }
+    let text = if looks_like_html(&fetched.body) {
+        readable_text(&fetched.body)
+    } else {
+        fetched.body.clone()
+    };
+    Ok(normalize_monitor_text(&text))
+}
+
+fn diff_sample(old: &str, new: &str) -> (Vec<String>, Vec<String>, usize, usize) {
+    let old_lines: std::collections::HashSet<&str> = old.lines().collect();
+    let new_lines: std::collections::HashSet<&str> = new.lines().collect();
+    let truncate = |l: &str| -> String {
+        if l.chars().count() > 200 {
+            format!("{}...", l.chars().take(200).collect::<String>())
+        } else {
+            l.to_string()
+        }
+    };
+    let added: Vec<String> = new
+        .lines()
+        .filter(|l| !old_lines.contains(l))
+        .map(truncate)
+        .collect();
+    let removed: Vec<String> = old
+        .lines()
+        .filter(|l| !new_lines.contains(l))
+        .map(truncate)
+        .collect();
+    let added_count = added.len();
+    let removed_count = removed.len();
+    (
+        added.into_iter().take(5).collect(),
+        removed.into_iter().take(5).collect(),
+        added_count,
+        removed_count,
+    )
+}
+
+fn cmd_monitor(opts: &Opts, args: &[String]) -> i32 {
+    let interval: f64 = flag_value(args, "--interval")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(10.0)
+        .clamp(0.0, 3600.0);
+    let count: usize = flag_value(args, "--count")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6)
+        .clamp(1, 10000);
+    let timeout: f64 = flag_value(args, "--timeout")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .clamp(0.0, 86400.0);
+    let positional = positional_args(args, &["--interval", "--count", "--timeout"]);
+    let Some(target) = positional.first() else {
+        eprintln!("cariin-cli: usage monitor <url> [--interval S] [--count N] [--timeout S]");
+        return 1;
+    };
+    let started = std::time::Instant::now();
+    let mut baseline: Option<(String, String)> = None;
+    let mut successes = 0usize;
+    for check in 1..=count {
+        if check > 1 {
+            if timeout > 0.0 && started.elapsed().as_secs_f64() + interval > timeout {
+                println!(
+                    "{{\"ok\":true,\"url\":{},\"check\":{},\"count\":{},\"changed\":false,\"timeout\":true,\"note\":\"overall timeout reached before the next check\"}}",
+                    json::escape(target),
+                    check - 1,
+                    count
+                );
+                return 0;
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(interval));
+        }
+        match fetch_monitor_text(opts, target) {
+            Ok(text) => {
+                successes += 1;
+                let hash = sha256_hex(text.as_bytes());
+                match &baseline {
+                    None => {
+                        println!(
+                            "{{\"ok\":true,\"url\":{},\"check\":{},\"count\":{},\"changed\":false,\"baseline\":true,\"hash\":{},\"added\":[],\"removed\":[],\"added_count\":0,\"removed_count\":0}}",
+                            json::escape(target),
+                            check,
+                            count,
+                            json::escape(&hash)
+                        );
+                        baseline = Some((text, hash));
+                    }
+                    Some((old_text, old_hash)) => {
+                        if &hash == old_hash {
+                            println!(
+                                "{{\"ok\":true,\"url\":{},\"check\":{},\"count\":{},\"changed\":false,\"hash\":{},\"previous_hash\":{},\"added\":[],\"removed\":[],\"added_count\":0,\"removed_count\":0}}",
+                                json::escape(target),
+                                check,
+                                count,
+                                json::escape(&hash),
+                                json::escape(old_hash)
+                            );
+                        } else {
+                            let (added, removed, added_count, removed_count) =
+                                diff_sample(old_text, &text);
+                            let added_json: Vec<String> =
+                                added.iter().map(|l| json::escape(l)).collect();
+                            let removed_json: Vec<String> =
+                                removed.iter().map(|l| json::escape(l)).collect();
+                            println!(
+                                "{{\"ok\":true,\"url\":{},\"check\":{},\"count\":{},\"changed\":true,\"hash\":{},\"previous_hash\":{},\"added\":[{}],\"removed\":[{}],\"added_count\":{},\"removed_count\":{}}}",
+                                json::escape(target),
+                                check,
+                                count,
+                                json::escape(&hash),
+                                json::escape(old_hash),
+                                added_json.join(","),
+                                removed_json.join(","),
+                                added_count,
+                                removed_count
+                            );
+                            return 0;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                println!(
+                    "{{\"ok\":false,\"url\":{},\"check\":{},\"count\":{},\"changed\":false,\"error\":{}}}",
+                    json::escape(target),
+                    check,
+                    count,
+                    json::escape(&e)
+                );
+                if baseline.is_none() && check == count {
+                    return 1;
+                }
+            }
+        }
+        let _ = std::io::stdout().flush();
+    }
+    if successes == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+
 fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
+    let mut owned_opts = opts.clone();
+    let mut owned_rest: Vec<String> = rest.to_vec();
+    if matches!(
+        verb,
+        "read" | "page" | "text" | "snapshot" | "markdown" | "readable"
+    ) && owned_rest.iter().any(|a| a == "--compact")
+    {
+        owned_opts.compact = true;
+        owned_rest.retain(|a| a != "--compact");
+    }
+    if matches!(verb, "record" | "monitor" | "vault") {
+        owned_rest.retain(|a| {
+            if a == "--json" {
+                owned_opts.json = true;
+                false
+            } else if a == "--headless" {
+                owned_opts.headless = true;
+                false
+            } else if a == "--compact" {
+                owned_opts.compact = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    let opts = &owned_opts;
+    let rest: &[String] = &owned_rest;
     if verb == "watch" {
         return cmd_watch(opts, rest);
+    }
+    if verb == "record" {
+        return cmd_record(opts, rest);
+    }
+    if verb == "monitor" {
+        return cmd_monitor(opts, rest);
+    }
+    if verb == "vault" {
+        return cmd_vault(opts, rest);
+    }
+    if verb == "open" && rest.iter().any(|a| a == "--agent") {
+        let parts: Vec<String> = rest
+            .iter()
+            .filter(|a| a.as_str() != "--agent")
+            .cloned()
+            .collect();
+        if parts.is_empty() {
+            eprintln!("cariin-cli: usage open --agent <url>");
+            return 1;
+        }
+        let target = normalize_url(&parts.join(" "));
+        if let Err(e) = check_allowed(opts, &target) {
+            eprintln!("cariin-cli: {e}");
+            return 1;
+        }
+        if opts.headless || gui_command("ping").is_none() {
+            return headless(opts, "open", &parts);
+        }
+        let (prev_url, _) = gui_active_tab().unwrap_or_default();
+        let Some(resp) = gui_command(&format!("open-agent {target}")) else {
+            eprintln!("cariin-cli: GUI stopped responding to open-agent");
+            return 1;
+        };
+        let ok = json::parse(&resp)
+            .and_then(|v| v.as_obj().and_then(|o| o.get("ok").cloned()))
+            .map(|v| matches!(v, JsonVal::Bool(true)))
+            .unwrap_or(false);
+        if !ok {
+            let err = json::parse(&resp)
+                .and_then(|v| {
+                    v.as_obj()
+                        .and_then(|o| o.get("error"))
+                        .and_then(JsonVal::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| resp.clone());
+            eprintln!("cariin-cli: open-agent failed: {err}");
+            return 1;
+        }
+        let (url, title) = gui_wait_settled_agent("", &target, true)
+            .unwrap_or_else(|| (target.clone(), String::new()));
+        println!(
+            "{{\"ok\":true,\"mode\":\"gui\",\"agent\":true,\"url\":{},\"title\":{}}}",
+            json::escape(&url),
+            json::escape(&title)
+        );
+        return 0;
     }
     if matches!(verb, "eval" | "screenshot") {
         if opts.headless {
@@ -2984,7 +4396,8 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
     }
     let gui_verbs = ["ping", "open", "snapshot", "page", "click", "tabs"];
     let filtered_snapshot = matches!(verb, "snapshot" | "page")
-        && rest.iter().any(|a| matches!(a.as_str(), "-i" | "-c" | "--interactive" | "--compact" | "-ic" | "-ci"));
+        && (opts.compact
+            || rest.iter().any(|a| matches!(a.as_str(), "-i" | "-c" | "--interactive" | "--compact" | "-ic" | "-ci")));
     let network_opts = !opts.session.is_empty()
         || !opts.headers.is_empty()
         || !opts.proxy.is_empty()
@@ -3001,9 +4414,10 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
             let interactive = rest
                 .iter()
                 .any(|a| matches!(a.as_str(), "-i" | "--interactive" | "-ic" | "-ci"));
-            let compact = rest
-                .iter()
-                .any(|a| matches!(a.as_str(), "-c" | "--compact" | "-ic" | "-ci"));
+            let compact = opts.compact
+                || rest
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-c" | "--compact" | "-ic" | "-ci"));
             if let Some(val) = json::parse(&resp) {
                 if let Some(items) = val
                     .as_obj()
@@ -3011,6 +4425,7 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
                     .and_then(JsonVal::as_arr)
                 {
                     let mut kept: Vec<String> = Vec::new();
+                    let mut seen_items: Vec<String> = Vec::new();
                     for item in items {
                         let Some(o) = item.as_obj() else { continue };
                         let kind = o.get("kind").and_then(JsonVal::as_str).unwrap_or("");
@@ -3020,6 +4435,25 @@ fn dispatch(opts: &Opts, verb: &str, rest: &[String]) -> i32 {
                         }
                         if compact && kind == "text" && label.split_whitespace().count() < 4 {
                             continue;
+                        }
+                        if compact {
+                            let url0 = o
+                                .get("url")
+                                .and_then(JsonVal::as_str)
+                                .or_else(|| o.get("href").and_then(JsonVal::as_str))
+                                .unwrap_or("");
+                            let key = format!(
+                                "{kind}|{}|{url0}",
+                                label
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                                    .to_lowercase()
+                            );
+                            if seen_items.contains(&key) {
+                                continue;
+                            }
+                            seen_items.push(key);
                         }
                         let r = o.get("ref").and_then(JsonVal::as_str).unwrap_or("");
                         let url = o
@@ -3146,6 +4580,7 @@ fn cmd_batch(opts: &Opts, args: &[String]) -> i32 {
                 match a.as_str() {
                     "--headless" => sub_opts.headless = true,
                     "--json" => sub_opts.json = true,
+                    "--compact" | "-c" => sub_opts.compact = true,
                     "--ua" | "--session" | "--header" | "--proxy" | "--retry"
                     | "--allowed-domains" | "--max-output" => {
                         if let Some(value) = raw.get(i + 1) {
@@ -3364,7 +4799,10 @@ fn csv_escape(cell: &str) -> String {
 
 
 fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
-    if args.iter().any(|a| a == "--json" || a == "--headless") {
+    if args
+        .iter()
+        .any(|a| a == "--json" || a == "--headless" || a == "--compact")
+    {
         let mut local = opts.clone();
         let filtered: Vec<String> = args
             .iter()
@@ -3374,6 +4812,9 @@ fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
                     false
                 } else if a.as_str() == "--headless" {
                     local.headless = true;
+                    false
+                } else if a.as_str() == "--compact" {
+                    local.compact = true;
                     false
                 } else {
                     true
@@ -3476,9 +4917,10 @@ fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
                 let interactive = args.iter().any(|a| {
                     matches!(a.as_str(), "-i" | "--interactive" | "-ic" | "-ci")
                 });
-                let compact = args
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "-c" | "--compact" | "-ic" | "-ci"));
+                let compact = opts.compact
+                    || args
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "-c" | "--compact" | "-ic" | "-ci"));
                 let unknown: Vec<&String> = args
                     .iter()
                     .filter(|a| {
@@ -3532,7 +4974,11 @@ fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
         }
         "text" => match load_html() {
             Some(html) => {
-                let text = readable_text(&html);
+                let text = if opts.compact {
+                    compact_text(&readable_of(&html))
+                } else {
+                    readable_text(&html)
+                };
                 if opts.json {
                     println!("{{\"ok\":true,\"text\":{}}}", json::escape(&text));
                 } else {
@@ -3841,14 +5287,61 @@ fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
             cmd.args(["-fL", "-o", &file, &url]);
             match cmd.output() {
                 Ok(out) if out.status.success() => {
-                    let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                    let data = std::fs::read(&file).unwrap_or_default();
+                    let bytes = data.len() as u64;
+                    let digest = sha256_hex(&data);
+                    let (scan, scan_note, infected) = if which("clamscan") {
+                        match Command::new("clamscan")
+                            .arg("--no-summary")
+                            .arg(&file)
+                            .output()
+                        {
+                            Ok(scan_out) if scan_out.status.code() == Some(0) => (
+                                "clean",
+                                "clamscan reported no infection".to_string(),
+                                false,
+                            ),
+                            Ok(scan_out) if scan_out.status.code() == Some(1) => (
+                                "infected",
+                                String::from_utf8_lossy(&scan_out.stdout)
+                                    .trim()
+                                    .to_string(),
+                                true,
+                            ),
+                            Ok(scan_out) => (
+                                "error",
+                                format!(
+                                    "clamscan failed: {}",
+                                    String::from_utf8_lossy(&scan_out.stderr).trim()
+                                ),
+                                false,
+                            ),
+                            Err(e) => ("error", format!("clamscan failed: {e}"), false),
+                        }
+                    } else {
+                        (
+                            "skipped",
+                            "clamav not installed, scan skipped".to_string(),
+                            false,
+                        )
+                    };
                     println!(
-                        "{{\"ok\":true,\"downloaded\":{},\"file\":{},\"bytes\":{}}}",
+                        "{{\"ok\":{},\"downloaded\":{},\"file\":{},\"bytes\":{},\"size\":{},\"sha256\":{},\"virus_scan\":{},\"virus_scan_note\":{}}}",
+                        !infected,
                         json::escape(&url),
                         json::escape(&file),
-                        bytes
+                        bytes,
+                        bytes,
+                        json::escape(&digest),
+                        json::escape(scan),
+                        json::escape(&scan_note)
                     );
-                    0
+                    if infected {
+                        eprintln!("cariin-cli: clamscan reported an infection in {file}");
+                        1
+                    } else {
+                        0
+                    }
                 }
                 Ok(out) => {
                     eprintln!(
@@ -4030,6 +5523,9 @@ fn headless(opts: &Opts, verb: &str, args: &[String]) -> i32 {
         "doctor" => cmd_doctor(opts),
         "skills" => cmd_skills(opts, args),
         "state" => cmd_state(opts, args),
+        "record" => cmd_record(opts, args),
+        "monitor" => cmd_monitor(opts, args),
+        "vault" => cmd_vault(opts, args),
         "batch" => cmd_batch(opts, args),
         "assert" => cmd_assert(opts, args),
         "wait" => cmd_wait(opts, args),
@@ -4058,6 +5554,7 @@ fn main() {
         retry: 0,
         allowed_domains: Vec::new(),
         max_output: 0,
+        compact: false,
     };
     let mut args: Vec<String> = Vec::new();
     let mut i = 0;
@@ -4068,6 +5565,7 @@ fn main() {
             match a.as_str() {
                 "--headless" => opts.headless = true,
                 "--json" => opts.json = true,
+                "--compact" | "-c" => opts.compact = true,
                 "--ua" | "--session" | "--header" | "--proxy" | "--retry"
                 | "--allowed-domains" | "--max-output" => {
                     match raw_args.get(i + 1) {

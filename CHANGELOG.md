@@ -3,6 +3,24 @@
 All notable changes to cariin-cli are documented here.
 Format follows Keep a Changelog.
 
+## [0.5.0] - 2026-12-13
+
+### Added
+- `record [--seconds N] [--interval secs] [--out path]` captures GUI
+  frames and combines them into a video or gif with ffmpeg when
+  present, otherwise leaves the frame folder and says so.
+- `read` handles PDF and local files, via pdftotext when present,
+  else a plain fallback extractor with its limits stated.
+- `vault set|list|fill|remove` keeps logins in ~/.dgxo/cariin and
+  fills login forms without printing the password.
+- `monitor <url>` checks a page periodically and reports changes
+  with a brief added/removed diff.
+- `--compact` on read/page/text dedupes lines and drops
+  boilerplate to save tokens.
+- `open --agent <url>` opens the page in the separate Agent tab.
+- `download` prints the sha256 and size, and scans with clamav
+  when present, saying plainly when it is not installed.
+
 ## [0.4.1] - 2026-12-13
 
 ### Fixed

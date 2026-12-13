@@ -82,6 +82,42 @@ itself. The headless session is kept in
 `~/.local/share/cariin-cli/session.json`, so commands chain across
 invocations. Cookies persist in a jar next to it.
 
+## Agent extras
+
+```sh
+cariin-cli open --agent https://example.com
+cariin-cli record --seconds 5 --interval 1 --out session.mp4
+cariin-cli --headless read https://example.com/paper.pdf
+cariin-cli vault set example alice
+cariin-cli vault list
+cariin-cli vault fill example
+cariin-cli --headless monitor https://example.com --interval 30 --count 10
+cariin-cli --headless --compact read https://example.com
+cariin-cli --headless download https://example.com/file.zip
+```
+
+- Agent cursor: in GUI mode an amber Agent cursor glides to the
+  target before an agent click fires, so a human can follow along.
+  It never takes the user's own clicks.
+- Agent tab: `open --agent <url>` opens a separate tab labeled
+  Agent beside the user's tab. Agent page, click, eval, and
+  screenshot act on that tab; the user's tab stays untouched.
+- `record` captures GUI frames and combines them into a video or
+  gif with ffmpeg when present; without ffmpeg it leaves the frame
+  folder and says so. GUI only.
+- `read` handles PDF and local files: pdftotext when present, else
+  a plain fallback extractor whose limits are stated in the reply.
+- `vault` keeps logins in `~/.dgxo/cariin` and `vault fill` fills
+  the login form without printing the password. The vault is local
+  encryption tied to a key file in the same folder; protect that
+  folder like the passwords themselves.
+- `monitor` checks a page periodically and reports whether it
+  changed, with a brief added/removed diff.
+- `--compact` dedupes repeated lines and drops boilerplate on
+  read/page/text, to save tokens.
+- `download` prints the file sha256 and size, and scans with
+  clamav when present, saying plainly when it is not installed.
+
 ## Build
 
 ```sh
